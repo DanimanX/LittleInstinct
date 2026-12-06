@@ -76,20 +76,30 @@ set_multicycle_path -setup -end \
   -rise_to   [get_clocks {ic|iki|u_pll|pll_i|cyclonev_pll|counter[2].output_counter|divclk}] 2
 
 # ---- debug observability registers, sampled without a synchroniser ------------
-set_false_path -to [get_keepers {*|debug_cpu_pc_meta[*]}]
-set_false_path -to [get_keepers {*|debug_cpu_retired_meta[*]}]
-set_false_path -to [get_keepers {*|debug_trace_frozen_meta}]
-set_false_path -to [get_keepers {*|debug_trace_shadow[*]}]
-set_false_path -to [get_keepers {*|debug_dep_valid_meta}]
-set_false_path -to [get_keepers {*|debug_dep_pc_hold[*]}]
-set_false_path -to [get_keepers {*|debug_dep_op_hold[*]}]
-set_false_path -to [get_keepers {*|debug_dep_trig_hold[*]}]
-set_false_path -to [get_keepers {*|debug_dep_cause_hold[*]}]
+foreach pat {
+  {*|debug_cpu_pc_meta[*]}
+  {*|debug_cpu_retired_meta[*]}
+  {*|debug_trace_frozen_meta}
+  {*|debug_trace_shadow[*]}
+  {*|debug_dep_valid_meta}
+  {*|debug_dep_pc_hold[*]}
+  {*|debug_dep_op_hold[*]}
+  {*|debug_dep_trig_hold[*]}
+  {*|debug_dep_cause_hold[*]}
+} {
+  set col [get_keepers -nowarn $pat]
+  if {[get_collection_size $col] > 0} {
+    set_false_path -to $col
+  }
+}
 
 # ---- debug overlay glyph path (V218) -------------------------------------------
 # h_count/v_count advance once per 8 clk_core cycles (6.25 MHz pixel enable)
 # and the overlay's snapshots once per frame, so the glyph lookup into the
 # registered overlay colour has 4 clocks. A source that changes mid-window
 # costs one debug pixel for one frame, nothing else.
-set_multicycle_path -setup -end 4 -to [get_keepers {*g_overlays.debug_red_q[*] *g_overlays.debug_green_q[*] *g_overlays.debug_blue_q[*]}]
-set_multicycle_path -hold  -end 3 -to [get_keepers {*g_overlays.debug_red_q[*] *g_overlays.debug_green_q[*] *g_overlays.debug_blue_q[*]}]
+set dbg_rgb [get_keepers -nowarn {*g_overlays.debug_red_q[*] *g_overlays.debug_green_q[*] *g_overlays.debug_blue_q[*]}]
+if {[get_collection_size $dbg_rgb] > 0} {
+  set_multicycle_path -setup -end 4 -to $dbg_rgb
+  set_multicycle_path -hold  -end 3 -to $dbg_rgb
+}

@@ -261,7 +261,9 @@ module ki_memory_bridge #(
     DCS_ROM_READ_ISSUE,
     DCS_ROM_READ_WAIT,
     VID_ISSUE,
-    VID_WAIT
+    VID_WAIT,
+    BG_SDRAM_WAIT,
+    BG_STUB_RETURN
   } state_t;
 
   state_t state = IDLE;
@@ -604,6 +606,80 @@ module ki_memory_bridge #(
 
   wire [27:0] active_storage_address =
       storage_address(active_address);
+
+  // ---- KI1 background hardware accelerator (ki_bg_accel) -----------------
+  // MMIO window at 0x1000_0200 .. 0x1000_023F (uncached KSEG1 0xB000_0200).
+  // Automatically activates its 32-instruction I-cache overlay at 0x0803_0BA0
+  // .. 0x0803_0C1F once the KI1 v1.5D signature (0x27bdfff8 at 0x0803_0B9C)
+  // is observed during the I-cache fill of line 0x0803_0B80.
+  logic        bg_mmio_wr    = 1'b0;
+  wire   [3:0] bg_mmio_addr  = active_address[5:2];
+  wire  [31:0] bg_mmio_wdata = active_data_write[31:0];
+  wire  [31:0] bg_mmio_rdata;
+  wire         bg_busy;
+  wire         bg_mem_req;
+  wire         bg_mem_wr;
+  wire  [24:0] bg_mem_word_addr;
+  wire   [4:0] bg_mem_burst;
+  wire [255:0] bg_mem_wdata;
+  wire  [31:0] bg_mem_wbe;
+  logic        bg_mem_ready  = 1'b0;
+  wire         bg_mem_rvalid = (state == BG_SDRAM_WAIT) && sdram_data_valid;
+  wire         bg_mem_done   = (state == BG_SDRAM_WAIT) && sdram_done_now;
+
+  ki_bg_accel u_bg_accel (
+    .clk           (clk),
+    .reset         (reset),
+    .mmio_wr       (bg_mmio_wr),
+    .mmio_addr     (bg_mmio_addr),
+    .mmio_wdata    (bg_mmio_wdata),
+    .mmio_rdata    (bg_mmio_rdata),
+    .busy          (bg_busy),
+    .mem_req       (bg_mem_req),
+    .mem_wr        (bg_mem_wr),
+    .mem_word_addr (bg_mem_word_addr),
+    .mem_burst     (bg_mem_burst),
+    .mem_wdata     (bg_mem_wdata),
+    .mem_wbe       (bg_mem_wbe),
+    .mem_ready     (bg_mem_ready),
+    .mem_rdata     (sdram_read_data),
+    .mem_rvalid    (bg_mem_rvalid),
+    .mem_done      (bg_mem_done)
+  );
+
+  logic       ki1_bg_sig_ok = 1'b0;
+  logic [1:0] bg_stub_line  = 2'd0; // 0..3 for 0x0803_0BA0..0x0803_0C00
+  logic [1:0] bg_stub_beat  = 2'd0; // 0..3 qword within 32-byte line
+
+  wire bg_mmio_selected = (active_address[31:6] == 26'h0400_008);
+  wire bg_mmio_wait_stall = bg_mmio_selected && active_rnw &&
+                            (active_address[5:2] == 4'h9) && bg_busy;
+  wire bg_stub_hit = ki1_bg_sig_ok && active_rnw && active_req64 &&
+                     (active_size == 3'd4) &&
+                     (active_address >= 32'h0803_0ba0) &&
+                     (active_address <= 32'h0803_0c1f);
+
+  function automatic logic [63:0] bg_stub_qword(input logic [3:0] idx);
+    case (idx)
+      4'd0:  bg_stub_qword = 64'h34090200_3c088000; // lui $t0,0x8000; ori $t1,$0,512 (16KB D$)
+      4'd1:  bg_stub_qword = 64'h2529ffff_bd010000; // cache 0x01,0($t0); addiu $t1,$t1,-1
+      4'd2:  bg_stub_qword = 64'h25080020_1520fffd; // bne $t1,$0,-3; addiu $t0,$t0,32
+      4'd3:  bg_stub_qword = 64'h44090000_3c08b000; // lui $t0,0xB000; mfc1 $t1,$f0
+      4'd4:  bg_stub_qword = 64'h44090800_ad090200; // sw $t1,0x200($t0); mfc1 $t1,$f1
+      4'd5:  bg_stub_qword = 64'h44091000_ad090204; // sw $t1,0x204($t0); mfc1 $t1,$f2
+      4'd6:  bg_stub_qword = 64'h44092000_ad090208; // sw $t1,0x208($t0); mfc1 $t1,$f4
+      4'd7:  bg_stub_qword = 64'h44092800_ad09020c; // sw $t1,0x20c($t0); mfc1 $t1,$f5
+      4'd8:  bg_stub_qword = 64'had170214_ad090210; // sw $t1,0x210($t0); sw $r23,0x214($t0)
+      4'd9:  bg_stub_qword = 64'had1b021c_ad1a0218; // sw $r26,0x218($t0); sw $r27,0x21c($t0)
+      4'd10: bg_stub_qword = 64'had080224_ad020220; // sw $r2,0x220($t0); sw $t0,0x224($t0) (GO)
+      4'd11: bg_stub_qword = 64'h8d090200_8d090224; // lw $t1,0x224($t0) (WAIT); lw $t1,0x200($t0)
+      4'd12: bg_stub_qword = 64'h8d090204_44890000; // mtc1 $t1,$f0; lw $t1,0x204($t0)
+      4'd13: bg_stub_qword = 64'h8d170214_44890800; // mtc1 $t1,$f1; lw $r23,0x214($t0)
+      4'd14: bg_stub_qword = 64'h03e00008_4404a000; // mfc1 $r4,$f20; jr $ra
+      4'd15: bg_stub_qword = 64'h00000000_27bd0008; // addiu $sp,$sp,8; nop
+      default: bg_stub_qword = 64'd0;
+    endcase
+  endfunction
 
   // ---- dirty-line write gather -------------------------------------------
   // A 32-byte dirty line reaches the bridge as four consecutive full-mask
@@ -996,6 +1072,16 @@ module ki_memory_bridge #(
     sdram_read <= 1'b0;
     sdram_write <= 1'b0;
     starve_evt <= 1'b0;
+    bg_mmio_wr <= 1'b0;
+    bg_mem_ready <= 1'b0;
+
+    // Detect KI1 v1.5D background routine signature (0x27bdfff8 at 0x0803_0B9C)
+    // as the last 32-bit word of I-cache line 0x0803_0B80 arrives from SDRAM.
+    if (sdram_data_valid && ((state == SDRAM_READ_WAIT) || fill_tail) &&
+        (operation_address == 32'h0803_0b80) && (read_words_remaining == 5'd2) &&
+        (sdram_read_data == 32'h27bd_fff8)) begin
+      ki1_bg_sig_ok <= 1'b1;
+    end
 
     if ((wb_count != 3'd0) && !wb_idle[5]) wb_idle <= wb_idle + 1'b1;
     if (sdram_done && done_owed) done_owed <= 1'b0;
@@ -1125,6 +1211,9 @@ module ki_memory_bridge #(
       vid_inflight <= 1'b0;
       vid_beat <= 1'b0;
       vid_read_buffer <= 32'd0;
+      ki1_bg_sig_ok <= 1'b0;
+      bg_stub_line <= 2'd0;
+      bg_stub_beat <= 2'd0;
     end else begin
       case (state)
         IDLE: begin
@@ -1150,6 +1239,15 @@ module ki_memory_bridge #(
             dcs_rom_inflight <= 1'b1;
             dcs_rom_request_seen_level <= 1'b1;
             state <= DCS_ROM_READ_ISSUE;
+          end else if (!ioctl_download && bg_mem_req && sdram_ready && !done_owed && !fill_tail) begin
+            sdram_address     <= bg_mem_word_addr;
+            sdram_burst       <= bg_mem_burst;
+            sdram_read        <= !bg_mem_wr;
+            sdram_write       <= bg_mem_wr;
+            sdram_write_data  <= bg_mem_wdata;
+            sdram_byte_enable <= bg_mem_wbe;
+            bg_mem_ready      <= 1'b1;
+            state             <= BG_SDRAM_WAIT;
           end else if (fb_line_req) begin
             // Route framebuffer dirty-line writebacks through the SDRAM
             // writeback path: with LINE_DQM=1, one 16-word burst carries the
@@ -1239,7 +1337,22 @@ module ki_memory_bridge #(
             operation_write_mask <= active_write_mask;
             operation_write_data <= active_data_write;
 
-            if (io_selected) begin
+            if (bg_mmio_selected) begin
+              if (!active_rnw) begin
+                bg_mmio_wr  <= 1'b1;
+                cpu_done    <= 1'b1;
+                cpu_pending <= 1'b0;
+              end else if (!bg_mmio_wait_stall) begin
+                cpu_data_read <= {bg_mmio_rdata, bg_mmio_rdata};
+                cpu_done      <= 1'b1;
+                cpu_pending   <= 1'b0;
+              end
+            end else if (bg_stub_hit) begin
+              automatic logic [8:0] stub_off = active_address[8:0] - 9'h1a0;
+              bg_stub_line <= stub_off[6:5];
+              bg_stub_beat <= 2'd0;
+              state        <= BG_STUB_RETURN;
+            end else if (io_selected) begin
               io_request <= 1'b1;
               io_write <= !active_rnw;
               io_address <= active_address;
@@ -1729,6 +1842,25 @@ module ki_memory_bridge #(
           end
         end
 
+        BG_SDRAM_WAIT: begin
+          if (sdram_done_now) begin
+            state <= IDLE;
+          end
+        end
+
+        BG_STUB_RETURN: begin
+          cpu_cache_data_q       <= bg_stub_qword({bg_stub_line, bg_stub_beat});
+          cpu_cache_data_ready_q <= 1'b1;
+          if (bg_stub_beat == 2'd3) begin
+            cpu_data_read <= bg_stub_qword({bg_stub_line, 2'd3});
+            cpu_done      <= 1'b1;
+            cpu_pending   <= 1'b0;
+            state         <= IDLE;
+          end else begin
+            bg_stub_beat <= bg_stub_beat + 2'd1;
+          end
+        end
+
         default: state <= IDLE;
       endcase
     end
@@ -1751,7 +1883,8 @@ module ki_memory_bridge #(
   // own ADAPTER_WAIT, so a direct fill cannot be mistaken for the bridge's.
   assign fast_ok = !reset && (state == IDLE) && !cpu_pending &&
                    (wb_count == 3'd0) && !done_owed && !fill_tail &&
-                   (download_count == 5'd0) && !cpu_hold;
+                   (download_count == 5'd0) && !cpu_hold &&
+                   !bg_busy && !bg_mem_req;
 
   // sdram_read is a one-cycle registered pulse in the state machine above, so
   // reading it here sees the previous cycle's value - still exactly one count
