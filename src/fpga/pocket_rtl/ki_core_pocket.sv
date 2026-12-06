@@ -252,6 +252,7 @@ wire sdram_ready;
 wire bist_busy;
 wire bist_done;
 wire loader_reset;
+wire pk_game_ki2;   // live 0xF0000010 register from pk_io, set by the KI2 instance
 wire loader_abort;
 wire [2:0] boot_state;
 wire boot_timed_out;
@@ -297,7 +298,7 @@ pk_io #(.ROM_BYTES(4718592)) pk_io
 	.target_dataslot_length     (target_dataslot_length),
 	.disk_bridge_rd_data        (disk_bridge_rd_data),
 	.pad_key                    (pad_key),
-	.game_select                (16'h0000),      // KI1; KI2 sets bit 0 via interact.json later
+	.game_select                (16'h0000),      // KI2 is selected at boot by a memory_write to 0xF0000010 (pk_io)
 	.dip_switches_i             (16'hffff),
 	.loader_reset               (loader_reset),
 	.loader_abort               (loader_abort),
@@ -329,7 +330,8 @@ pk_io #(.ROM_BYTES(4718592)) pk_io
 	.img_readonly               (img_readonly),
 	.img_size                   (img_size),
 	.overflow                   (loader_overflow),
-	.debug_disk_info            (debug_disk_info)
+	.debug_disk_info            (debug_disk_info),
+	.game_ki2_o                 (pk_game_ki2)
 );
 
 ki_startup_osd_button startup_osd_button_inst
@@ -342,12 +344,19 @@ ki_startup_osd_button startup_osd_button_inst
 	.osd_button_o(startup_osd_button)
 );
 
-reg game_ki2 = 1'b0;
+reg game_ki2_latched = 1'b0;   // selector word from pk_io S_SEL (sampled at PLL lock)
+// The board, ATA and debug page use the live OR: the KI2 memory_write arrives
+// after S_SEL, but long before the CPU leaves reset (it waits for the slots).
+// One register on clk_core so every consumer sees a plain flop, as in v1.2.0
+// (the bit settles once at boot; the extra cycle is irrelevant). V239 closed
+// timing at -1.55 ns with the OR feeding the bus decoders directly.
+reg  game_ki2 = 1'b0;
+always @(posedge clk_core) game_ki2 <= game_ki2_latched | pk_game_ki2;
 reg [15:0] dip_switches = 16'hffff;
 
 always @(posedge clk_core) begin
 	if(ioctl_wr && (ioctl_index == 16'h0000) && (ioctl_addr < 27'd2)) begin
-		game_ki2 <= ioctl_dout[0];
+		game_ki2_latched <= ioctl_dout[0];
 	end
 	if(ioctl_wr && (ioctl_index == 16'h00fe) && (ioctl_addr < 27'd2)) begin
 		dip_switches <= ioctl_dout;
@@ -2063,6 +2072,7 @@ generate if (DEBUG_BUILD) begin : g_overlays
 	ki_debug_screen #(.ENABLE_EXTRA_PAGES(1'b1)) debug_screen
 	(
 		.clk(clk_core),
+		.game_ki2(game_ki2),
 		.frame_start(frame_start),
 		.h_count(h_count),
 		.v_count(v_count),

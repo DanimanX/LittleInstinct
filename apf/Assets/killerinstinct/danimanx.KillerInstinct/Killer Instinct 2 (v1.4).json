@@ -15,6 +15,12 @@
 				"id": 2,
 				"filename": "kinst2.img"
 			}
+		],
+		"memory_writes": [
+			{
+				"address": "0xF0000010",
+				"data": "0x00000001"
+			}
 		]
 	}
 }

@@ -5,6 +5,7 @@ module ki_debug_screen #(
   parameter bit ENABLE_EXTRA_PAGES = 1'b0
 ) (
   input  wire         clk,
+  input  wire         game_ki2,     // Pocket: live game selector, shown as K1/K2 on row 0
   input  wire         frame_start,
   input  wire   [9:0] h_count,
   input  wire   [9:0] v_count,
@@ -503,6 +504,10 @@ module ki_debug_screen #(
     end
   endfunction
 
+  // Registered copy of the game selector for the title row (V238+).
+  logic game_ki2_r = 1'b0;
+  always_ff @(posedge clk) game_ki2_r <= game_ki2;
+
   function automatic [7:0] screen_char(
     input logic [3:0] row,
     input logic [4:0] column,
@@ -615,7 +620,8 @@ module ki_debug_screen #(
           0: screen_char="K"; 1: screen_char="I"; 3: screen_char="D";
           4: screen_char="E"; 5: screen_char="B"; 6: screen_char="U";
           7: screen_char="G"; 9: screen_char="V";
-          10: screen_char="2"; 11: screen_char="3"; 12: screen_char="7";
+          10: screen_char="2"; 11: screen_char="3"; 12: screen_char="9";
+          14: screen_char="K"; 15: screen_char=game_ki2_r ? "2" : "1";
           default: screen_char=" ";
         endcase
         1: case (column)
