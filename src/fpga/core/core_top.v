@@ -324,6 +324,7 @@ assign aux_scl   = 1'bZ;
 
     wire    [31:0]  cmd_bridge_rd_data;
     wire    [31:0]  disk_bridge_rd_data;
+    wire    [31:0]  perf_log_rd_data;
 
 // for bridge write data, we just broadcast it to all bus devices
 // for bridge read data, we have to mux it
@@ -334,6 +335,9 @@ always @(*) begin
     end
     32'h4000xxxx: begin
         bridge_rd_data <= disk_bridge_rd_data;
+    end
+    32'h5000xxxx: begin
+        bridge_rd_data <= perf_log_rd_data;
     end
     32'hF8xxxxxx: begin
         bridge_rd_data <= cmd_bridge_rd_data;
@@ -416,9 +420,19 @@ end
 
 // bridge data slot access
 // synchronous to clk_74a
-    wire    [9:0]   datatable_addr;
-    wire            datatable_wren;
-    wire    [31:0]  datatable_data;
+    // V245: the perf log slot (data.json index 3, id 10) is nonvolatile, and
+    // APF saves such a slot on exit with the size its table entry holds - 0
+    // until a file exists. Keep entry 3's size word (2*3+1) at the ring's
+    // 2 KiB, rewriting it every ~0.9 ms so a table APF writes later (it
+    // reloads it at boot) cannot leave it 0. Port a is otherwise unused.
+    reg     [9:0]   datatable_addr = 10'd7;
+    reg             datatable_wren = 1'b0;
+    reg     [31:0]  datatable_data = 32'h0000_0800;
+    reg     [15:0]  datatable_timer = 16'd0;
+    always @(posedge clk_74a) begin
+        datatable_timer <= datatable_timer + 16'd1;
+        datatable_wren  <= (datatable_timer == 16'hffff);
+    end
     wire    [31:0]  datatable_q;
 
 core_bridge_cmd icb (
@@ -528,6 +542,7 @@ ki_pocket_top iki (
     .target_dataslot_bridgeaddr ( target_dataslot_bridgeaddr ),
     .target_dataslot_length     ( target_dataslot_length ),
     .disk_bridge_rd_data        ( disk_bridge_rd_data ),
+    .perf_log_rd_data           ( perf_log_rd_data ),
 
     .pad_key                    ( cont1_key ),
     .apf_dataslot_complete      ( dataslot_allcomplete ),

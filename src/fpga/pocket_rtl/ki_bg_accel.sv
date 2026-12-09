@@ -25,6 +25,9 @@ module ki_bg_accel (
 
   // Status
   output logic         busy = 1'b0,
+  // V242 probe: the call's parameters as the stub wrote them, for the
+  // Perf overlay. {dst_base, src_fb, tile_base, mode, 1'b0, yscroll, k}.
+  output wire  [135:0] dbg_params,
 
   // SDRAM burst master port (to ki_memory_bridge_pocket arbiter)
   output logic         mem_req       = 1'b0,
@@ -52,6 +55,9 @@ module ki_bg_accel (
   logic [31:0] r_dst_base  = 32'd0; // 0x18: $r26
   logic  [3:0] r_k         = 4'd0;  // 0x1C: min($r27, 8)
   logic  [2:0] r_yscroll   = 3'd0;  // 0x20: $r2[2:0]
+
+  assign dbg_params = {r_dst_base, r_src_fb, r_tile_base, r_mode,
+                       1'b0, r_yscroll, r_k};
 
   always_comb begin
     case (mmio_addr)

@@ -31,6 +31,8 @@ module emu
 	output [31:0] target_dataslot_bridgeaddr,
 	output [31:0] target_dataslot_length,
 	output [31:0] disk_bridge_rd_data,
+	// V245: the perf log ring, APF bridge 0x5000_0000 (see ki_perf_log.sv)
+	output [31:0] perf_log_rd_data,
 	input  [31:0] pad_key,
 	// APF Host Command 0x008F: all data slot accesses complete. This is the
 	// host's end-of-stream marker for the ROM slot.
@@ -842,6 +844,11 @@ wire [223:0] debug_perf_bus;
 // CPU cycles. Crossed into the CPU domain inside ki_cpu_core.
 wire  [15:0] bridge_perf_out;
 wire  [15:0] bridge_perf_burst;
+// V241: KI1 background accelerator census per game frame (BB BM BN WB on the
+// Perf page); see ki_memory_bridge_pocket.sv's perf_bg port.
+wire  [95:0] bridge_perf_bg;
+wire [135:0] bridge_perf_bg_params;  // V242 probe
+wire  [63:0] bridge_perf_bg_arm;     // V244 probe
 // WHERE the frame's instructions retired, nine 16-bit fields of 256. Same
 // per-bit sync as the other perf buses: latched once a frame in the CPU
 // domain, so it has been still for thousands of cycles by the time the video
@@ -1580,6 +1587,10 @@ ki_memory_bridge #(.LINE_DQM(1'b1)) memory_bridge
 	.perf_frame(frame_start),
 	.perf_cpu_outstanding(bridge_perf_out),
 	.perf_cpu_burst(bridge_perf_burst),
+	.perf_flip(perf_flip),
+	.perf_bg(bridge_perf_bg),
+	.perf_bg_params(bridge_perf_bg_params),
+	.perf_bg_arm(bridge_perf_bg_arm),
 	.debug_write_count(),
 	.debug_low_write_count(),
 	.debug_main_write_count(),
@@ -2065,6 +2076,7 @@ wire [6:0] fps_value;
 wire fps_box_pixel;
 wire fps_glyph_pixel;
 
+wire perf_mini_show;  // overlay_mode == OVL_ON, assigned below
 generate if (DEBUG_BUILD) begin : g_overlays
 	assign fps_box_pixel   = 1'b0;
 	assign fps_glyph_pixel = 1'b0;
@@ -2164,6 +2176,8 @@ generate if (DEBUG_BUILD) begin : g_overlays
 		.perf_worst({debug_perf_worst_sync[223:160], fps_latched, debug_perf_worst_sync[143:0]}),
 		// V217: the PC profile does not fit beside the census (1853 of 1848
 		// LABs); left unread so its counters are pruned.
+		// V241: same clk_core domain as the bridge, latched once a game frame.
+		.bg_perf(bridge_perf_bg[63:0]),
 		.perf_prof(336'd0),
 		.prof_fine_base(3'd0),
 		.trace_bus(896'd0),
@@ -2189,13 +2203,34 @@ generate if (DEBUG_BUILD) begin : g_overlays
 	assign debug_green = debug_green_q;
 	assign debug_blue  = debug_blue_q;
 end else begin : g_no_overlays
-	// Release: nothing renders. The video mux below folds these constants
-	// away, so neither overlay nor the registers feeding them are built.
+	// Release: ki_debug_screen does not fit beside ki_bg_accel. V241: the
+	// accelerator census and frame rate only, over the game, toggled by
+	// START+SELECT like the debug screen (ki_perf_mini.sv).
+	ki_perf_log perf_log
+	(
+		.clk(clk_core),
+		.reset(shell_reset),
+		.perf_bg(bridge_perf_bg),
+		.bg_params(bridge_perf_bg_params),
+		.bg_arm(bridge_perf_bg_arm),
+		.fp(fps_latched),
+		.clk_74a(clk_74a),
+		.bridge_addr(bridge_addr),
+		.bridge_rd(bridge_rd),
+		.bridge_rd_data(perf_log_rd_data)
+	);
+
+	// V245: ki_perf_mini (135 ALMs) does not fit beside ki_perf_log at 100 %
+	// of the LABs; the log carries the same numbers and more. To bring the
+	// overlay back, instantiate it here as in V241-V244.
 	assign fps_box_pixel   = 1'b0;
 	assign fps_glyph_pixel = 1'b0;
 	assign debug_red       = 8'h00;
 	assign debug_green     = 8'h00;
 	assign debug_blue      = 8'h00;
+end endgenerate
+generate if (DEBUG_BUILD) begin : g_no_perf_log
+	assign perf_log_rd_data = 32'd0;
 end endgenerate
 
 // Overlay mode is three-state: OVL_AUTO shows debug only before first frame
@@ -2209,6 +2244,8 @@ always @(posedge clk_core) begin
 	else if (dbg_chord_pulse)
 		overlay_mode <= show_debug ? OVL_OFF : OVL_ON;
 end
+
+assign perf_mini_show = (overlay_mode == OVL_ON);
 
 wire show_debug = (overlay_mode == OVL_ON) ||
                   ((overlay_mode == OVL_AUTO) &&
@@ -2237,7 +2274,7 @@ always @(*) begin
 			blue  = framebuffer_blue;
 		end
 
-		if(status[3] && fps_box_pixel) begin
+		if(fps_box_pixel) begin
 			red = fps_glyph_pixel ? 8'hf0 : 8'h08;
 			green = fps_glyph_pixel ? 8'hf0 : 8'h08;
 			blue = fps_glyph_pixel ? 8'hf0 : 8'h08;

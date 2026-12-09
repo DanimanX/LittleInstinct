@@ -56,6 +56,8 @@ module tb_bg_stub;
   wire  [31:0] io_address, io_write_data;
   wire   [3:0] io_byte_enable;
   wire         ioctl_wait, boot_loaded;
+  logic        video_request = 1'b0;
+  logic [27:0] video_address = 28'd0;
   wire  [63:0] video_data;
   wire         video_data_valid, video_done;
   wire         dcs_rom_ready;
@@ -95,6 +97,10 @@ module tb_bg_stub;
   int          sd_beats = 0;
   int          sd_idx = 0;
   int          sd_timer = 0;
+  // V244: hold the beat with this index back one clock, once per burst (-1:
+  // never). The real adapter does not promise a beat every clock.
+  int          gap_beat = -1;
+  bit          gap_taken = 0;
 
   assign sdram_ready = !sd_busy;
 
@@ -116,6 +122,7 @@ module tb_bg_stub;
         sd_beats    <= sdram_burst >> 1; // two 16-bit words per clk beat
         sd_idx      <= 0;
         sd_timer    <= READ_LAT;
+        gap_taken   <= 0;
       end else if (sdram_write) begin
         for (int k = 0; k < 16; k++) begin
           if (k < sdram_burst) begin
@@ -138,6 +145,8 @@ module tb_bg_stub;
       end
     end else if (sd_timer != 0) begin
       sd_timer <= sd_timer - 1;
+    end else if ((sd_idx == gap_beat) && !gap_taken) begin
+      gap_taken <= 1;
     end else if (sd_idx < sd_beats) begin
       sdram_read_data <= {mem[sd_addr + 2*sd_idx + 1], mem[sd_addr + 2*sd_idx]};
       sdram_data_valid <= 1'b1;
@@ -165,7 +174,8 @@ module tb_bg_stub;
     .ioctl_download(1'b0), .ioctl_wr(1'b0), .ioctl_index(16'd0),
     .ioctl_addr(27'd0), .ioctl_dout(16'd0),
     .ioctl_wait(ioctl_wait), .boot_loaded(boot_loaded),
-    .video_request(1'b0), .video_address(28'd0), .video_words(3'd0),
+    .video_request(video_request), .video_address(video_address),
+    .video_words(3'd0),
     .video_data(video_data), .video_data_valid(video_data_valid),
     .video_done(video_done),
     .dcs_rom_request(1'b0), .dcs_rom_address(19'd0),
@@ -399,12 +409,109 @@ module tb_bg_stub;
             64'h4444333322221111, 64'h8888777766665555,
             64'hccccbbbbaaaa9999, 64'h1110ffffeeeedddd);  // 16'h1111 * 16 truncates to 16'h1110
 
+    // 4b. V244: the same arming with the signature's beat - the last one -
+    //     arriving a clock late. Reset clears the arming; the stub's line
+    //     must still come back as the stub, not as the game's code.
+    reset = 1'b1;
+    repeat (4) @(negedge clk);
+    reset = 1'b0;
+    repeat (4) @(negedge clk);
+    gap_beat = 7;
+    do_fill(32'h0803_0b80, "signature line, late last beat",
+            64'h0e00c2e70297b820, 64'h8fbf00000000a025,
+            64'h03e0000827bd0008, 64'h27bdfff800000000);
+    gap_beat = -1;
+    do_fill(32'h0803_0ba0, "stub line 0 after a late signature beat",
+            64'h34090200_3c088000, 64'h2529ffff_bd010000,
+            64'h25080020_1520fffd, 64'h44090000_3c08b000);
+
+    // 4c. V244: arming from the replaced line itself, with line 0x0803_0B80
+    //     never fetched (hardware: a KI1 boot straight into a fight ran with
+    //     the stub never armed). The first fill of 0x0803_0BA0 is the game's
+    //     own code; it arms the stub, and the next fill is the stub.
+    reset = 1'b1;
+    repeat (4) @(negedge clk);
+    reset = 1'b0;
+    repeat (4) @(negedge clk);
+    do_fill(32'h0803_0ba0, "0BA0 before arming: the game's code",
+            64'h14200002_2b610008, 64'h241b0008_afbf0000,
+            64'h001bd880_3c148803, 64'h3c167bde_26940c68);
+    do_fill(32'h0803_0ba0, "0BA0 after arming by its own code: the stub",
+            64'h34090200_3c088000, 64'h2529ffff_bd010000,
+            64'h25080020_1520fffd, 64'h44090000_3c08b000);
+
+    // 4d. V246: a CPU write into the replaced lines (an overlay load)
+    //     disarms; the next fill of 0x0803_0BA0 is the game's code again,
+    //     and it re-arms from it.
+    cpu_write32(32'h0803_0bb0, 32'h0000_0000, "write into the stub range");
+    do_fill(32'h0803_0ba0, "0BA0 after a write into it: the game's code",
+            64'h14200002_2b610008, 64'h241b0008_afbf0000,
+            64'h001bd880_00000000, 64'h3c167bde_26940c68);
+    do_fill(32'h0803_0ba0, "0BA0 re-armed: the stub",
+            64'h34090200_3c088000, 64'h2529ffff_bd010000,
+            64'h25080020_1520fffd, 64'h44090000_3c08b000);
+
     // 5. The MMIO window the stub writes its arguments to. Register 0 is
     //    $f0, the bit-stream pointer: store and read it back.
     cpu_write32(32'h1000_0200, 32'h1234_5678, "mmio store");
     cpu_read32 (32'h1000_0200, rd, "mmio load");
     check("mmio: register 0 reads back what was stored", rd == 32'h1234_5678);
     if (rd != 32'h1234_5678) $display("      got %08h", rd);
+
+    // 6. V243: scanout keeps the bridge while the CPU sits on the stub's WAIT
+    //    load. On hardware the load aged past the CPU starvation guard at
+    //    once, the guard locked scanout out for the whole accelerator run, and
+    //    the top ~120 lines of every frame came out black. A whole-screen
+    //    uncompressed copy (k = 0), checked for its pixels too.
+    begin : accel_vs_scanout
+      automatic int src = word_of(32'h0810_0000);
+      automatic int dst = 32'h0003_0000 >> 1;  // KI_STORE_LOW + 0x30000
+      automatic int vid_during = 0;
+      automatic int busy_cycles = 0;
+      automatic int timeout = 0;
+      automatic bit bad_px = 0;
+      for (int i = 0; i < 320*240; i++) mem[src + i] = i[15:0] ^ 16'h5a5a;
+
+      cpu_write32(32'h1000_0208, 32'h8810_0000, "accel: tile base");
+      cpu_write32(32'h1000_020c, 32'h8000_0000, "accel: mode = uncompressed");
+      cpu_write32(32'h1000_0210, 32'h8003_0000, "accel: src fb");
+      cpu_write32(32'h1000_0214, 32'h8811_0000, "accel: depth map");
+      cpu_write32(32'h1000_0218, 32'h8003_0000, "accel: dst");
+      cpu_write32(32'h1000_021c, 32'h0000_0000, "accel: k = 0");
+      cpu_write32(32'h1000_0220, 32'h0000_0000, "accel: yscroll = 0");
+      cpu_write32(32'h1000_0224, 32'h0000_0000, "accel: GO");
+
+      // The stub's WAIT load, left outstanding.
+      @(negedge clk);
+      cpu_address = 32'h1000_0224; cpu_rnw = 1'b1; cpu_req64 = 1'b0;
+      cpu_size = 3'd2; cpu_request = 1'b1;
+      @(negedge clk);
+      cpu_request = 1'b0;
+
+      // Scanout asks for a line chunk the whole time; count what it gets
+      // while the accelerator is still busy.
+      video_address = 28'h006_0000;
+      video_request = 1'b1;
+      while (!cpu_done && (timeout < 2_000_000)) begin
+        @(negedge clk);
+        timeout = timeout + 1;
+        if (dut.bg_busy) busy_cycles = busy_cycles + 1;
+        if (video_done && dut.bg_busy) vid_during = vid_during + 1;
+      end
+      video_request = 1'b0;
+      $display("---- accelerator busy %0d cycles, scanout served %0d times meanwhile",
+               busy_cycles, vid_during);
+      check("accel: WAIT load completes when the accelerator does", cpu_done);
+      // One 16-word video burst per ~20 cycles is what an idle bridge gives;
+      // anything near zero is the lock-out.
+      check("accel: scanout is served while the CPU waits on WAIT",
+            vid_during > busy_cycles / 200);
+      for (int y = 0; y < 240; y += 37)
+        for (int x = 0; x < 320; x += 53)
+          if (mem[dst + y*320 + x] !== (((y*320 + x) & 16'hffff) ^ 16'h5a5a))
+            bad_px = 1;
+      check("accel: uncompressed copy lands in the framebuffer", !bad_px);
+    end
 
     $display("== %0s (%0d failure(s))",
              (errors == 0) ? "ALL PASS" : "FAILURES", errors);

@@ -163,6 +163,31 @@ module ki_memory_bridge #(
   input  wire         perf_frame,
   output logic [15:0] perf_cpu_outstanding = 16'd0,
   output logic [15:0] perf_cpu_burst = 16'd0,
+  // V241: KI1 background accelerator census, one GAME frame (page flip to
+  // page flip, perf_flip toggles at each) per window, latched at the flip and
+  // held for the next frame. clk_core cycles; the CPU shares this clock.
+  //
+  //   [15:0]  BB  cycles ki_bg_accel was busy, units of 256. The stub's
+  //               WAIT load stalls the CPU for all of it.
+  //   [31:16] BM  of those, cycles with an accelerator SDRAM request waiting
+  //               for the arbiter or in its burst, units of 256
+  //   [47:32] BN  accelerator starts (busy rising), a count
+  //   [63:48] WB  CPU dirty-line write-backs, a count (the stub's D-cache
+  //               flush adds its dirty lines here)
+  //   [79:64] CY  the game frame's length, units of 256
+  //   [95:80] BW  cycles the CPU's WAIT load sat in this bridge, x256
+  input  wire         perf_flip,
+  output logic [95:0] perf_bg = 96'd0,
+  // V242: ki_bg_accel's dbg_params, live (constant between calls).
+  output wire [135:0] perf_bg_params,
+  // V244/V246: how the stub got (or did not get) armed, since reset.
+  //   [63:32] the last word read at 0x0803_0B9C (the signature slot)
+  //   [31:24] completed SDRAM reads of line 0x0803_0B80 (saturating)
+  //   [23:16] SDRAM reads of line 0x0803_0BA0, i.e. served unarmed
+  //   [15:8]  stub line 0 served
+  //   [7:4]   disarms by a CPU write into 0x0803_0B80..0x0803_0C1F
+  //   [1] ever armed by 0BA0, [0] armed now
+  output logic [63:0] perf_bg_arm = 64'd0,
   output logic [31:0] debug_write_count = 32'h0000_0000,
   output logic [31:0] debug_low_write_count = 32'h0000_0000,
   output logic [31:0] debug_main_write_count = 32'h0000_0000,
@@ -485,7 +510,13 @@ module ki_memory_bridge #(
   // census still puts ~0620 x 256 cycles of each fight frame in D-cache
   // stall. cpu_wait resets once the CPU is served, so video and DCS still
   // get the bridge between CPU requests.
-  wire        cpu_starved = cpu_turn && cpu_wait[2];
+  //
+  // V243: not while the CPU's request is the background stub's WAIT load.
+  // That load is answered only when ki_bg_accel finishes (~40 % of a fight
+  // frame), so it aged past the guard at once and locked scanout and the DCS
+  // ROM out for the whole run: the top ~120 lines of every frame came out
+  // black, sprites included. Assigned below bg_mmio_wait_stall.
+  wire        cpu_starved;
 
   // Debug: what the bridge last did for the CPU port, and the worst it ever
   // made the CPU wait. See the port's comment for the bit layout.
@@ -635,6 +666,7 @@ module ki_memory_bridge #(
     .mmio_wdata    (bg_mmio_wdata),
     .mmio_rdata    (bg_mmio_rdata),
     .busy          (bg_busy),
+    .dbg_params    (perf_bg_params),
     .mem_req       (bg_mem_req),
     .mem_wr        (bg_mem_wr),
     .mem_word_addr (bg_mem_word_addr),
@@ -647,6 +679,51 @@ module ki_memory_bridge #(
     .mem_done      (bg_mem_done)
   );
 
+  // perf_bg (V241). perf_flip changes level at every page flip.
+  logic        pbg_flip_d = 1'b0;
+  logic        pbg_busy_d = 1'b0;
+  logic [23:0] pbg_busy   = 24'd0;
+  logic [23:0] pbg_mem    = 24'd0;
+  logic [15:0] pbg_go     = 16'd0;
+  logic [15:0] pbg_wb     = 16'd0;
+  logic [23:0] pbg_cy     = 24'd0;
+  logic [23:0] pbg_bw     = 24'd0;
+  always_ff @(posedge clk) begin
+    pbg_flip_d <= perf_flip;
+    pbg_busy_d <= bg_busy;
+    if (reset) begin
+      pbg_busy <= 24'd0;
+      pbg_mem  <= 24'd0;
+      pbg_go   <= 16'd0;
+      pbg_wb   <= 16'd0;
+      pbg_cy   <= 24'd0;
+      pbg_bw   <= 24'd0;
+      perf_bg  <= 96'd0;
+    end else if (perf_flip != pbg_flip_d) begin
+      perf_bg  <= {pbg_bw[23:8], pbg_cy[23:8],
+                   pbg_wb, pbg_go, pbg_mem[23:8], pbg_busy[23:8]};
+      pbg_cy   <= 24'd0;
+      pbg_bw   <= 24'd0;
+      pbg_busy <= 24'd0;
+      pbg_mem  <= 24'd0;
+      pbg_go   <= 16'd0;
+      pbg_wb   <= 16'd0;
+    end else begin
+      if (bg_busy && pbg_busy != 24'hFFFFFF)
+        pbg_busy <= pbg_busy + 24'd1;
+      if ((bg_mem_req || state == BG_SDRAM_WAIT) && pbg_mem != 24'hFFFFFF)
+        pbg_mem <= pbg_mem + 24'd1;
+      if (bg_busy && !pbg_busy_d && pbg_go != 16'hFFFF)
+        pbg_go <= pbg_go + 16'd1;
+      if (cpu_request && cpu_line_write && pbg_wb != 16'hFFFF)
+        pbg_wb <= pbg_wb + 16'd1;
+      if (pbg_cy != 24'hFFFFFF)
+        pbg_cy <= pbg_cy + 24'd1;
+      if (cpu_pending && bg_mmio_wait_stall && pbg_bw != 24'hFFFFFF)
+        pbg_bw <= pbg_bw + 24'd1;
+    end
+  end
+
   logic       ki1_bg_sig_ok = 1'b0;
   logic [1:0] bg_stub_line  = 2'd0; // 0..3 for 0x0803_0BA0..0x0803_0C00
   logic [1:0] bg_stub_beat  = 2'd0; // 0..3 qword within 32-byte line
@@ -654,6 +731,7 @@ module ki_memory_bridge #(
   wire bg_mmio_selected = (active_address[31:6] == 26'h0400_008);
   wire bg_mmio_wait_stall = bg_mmio_selected && active_rnw &&
                             (active_address[5:2] == 4'h9) && bg_busy;
+  assign cpu_starved = cpu_turn && cpu_wait[2] && !bg_mmio_wait_stall;
   wire bg_stub_hit = ki1_bg_sig_ok && active_rnw && active_req64 &&
                      (active_size == 3'd4) &&
                      (active_address >= 32'h0803_0ba0) &&
@@ -1082,6 +1160,41 @@ module ki_memory_bridge #(
         (sdram_read_data == 32'h27bd_fff8)) begin
       ki1_bg_sig_ok <= 1'b1;
     end
+    // V244: or by the first word of the line the stub replaces, 0x0803_0BA0,
+    // arriving from SDRAM as the game's own `slti at,k1,8`. On hardware a
+    // KI1 v1.5D boot straight into a fight ran with the stub never armed
+    // (BN 0, all parameters 0). This is the line that matters: once it is
+    // seen intact, every later fill of it is served as the stub.
+    if (sdram_data_valid && (state == SDRAM_READ_WAIT) &&
+        (operation_address == 32'h0803_0ba0) && (read_words_remaining == 5'd16) &&
+        (sdram_read_data == 32'h2b61_0008)) begin
+      ki1_bg_sig_ok <= 1'b1;
+      perf_bg_arm[1] <= 1'b1;
+    end
+    perf_bg_arm[0] <= ki1_bg_sig_ok;
+    if (sdram_data_valid && (state == SDRAM_READ_WAIT) &&
+        (operation_address == 32'h0803_0b80) && (read_words_remaining == 5'd2)) begin
+      perf_bg_arm[63:32] <= sdram_read_data;
+      if (perf_bg_arm[31:24] != 8'hff)
+        perf_bg_arm[31:24] <= perf_bg_arm[31:24] + 8'd1;
+    end
+    if (sdram_data_valid && (state == SDRAM_READ_WAIT) &&
+        (operation_address == 32'h0803_0ba0) && (read_words_remaining == 5'd16) &&
+        (perf_bg_arm[23:16] != 8'hff))
+      perf_bg_arm[23:16] <= perf_bg_arm[23:16] + 8'd1;
+    if ((state == BG_STUB_RETURN) && (bg_stub_line == 2'd0) &&
+        (bg_stub_beat == 2'd0) && (perf_bg_arm[15:8] != 8'hff))
+      perf_bg_arm[15:8] <= perf_bg_arm[15:8] + 8'd1;
+    // V246: the stub stands in for code that is in RAM; once the game writes
+    // anything over the lines it replaces (an overlay load: KI1 may keep other
+    // code there in some stages), the arming no longer holds. Disarm, and let
+    // the next fill of 0x0803_0B80 or 0x0803_0BA0 verify the new code.
+    if (cpu_request && !cpu_rnw &&
+        (cpu_address >= 32'h0803_0b80) && (cpu_address <= 32'h0803_0c1f)) begin
+      ki1_bg_sig_ok <= 1'b0;
+      if (perf_bg_arm[7:4] != 4'hf)
+        perf_bg_arm[7:4] <= perf_bg_arm[7:4] + 4'd1;
+    end
 
     if ((wb_count != 3'd0) && !wb_idle[5]) wb_idle <= wb_idle + 1'b1;
     if (sdram_done && done_owed) done_owed <= 1'b0;
@@ -1212,6 +1325,7 @@ module ki_memory_bridge #(
       vid_beat <= 1'b0;
       vid_read_buffer <= 32'd0;
       ki1_bg_sig_ok <= 1'b0;
+      perf_bg_arm <= 64'd0;
       bg_stub_line <= 2'd0;
       bg_stub_beat <= 2'd0;
     end else begin

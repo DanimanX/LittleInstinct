@@ -1567,6 +1567,7 @@ generate if (DEBUG_BUILD) begin : g_overlays
 		.page(status[6:5]),
 		.perf(debug_perf_bus_sync),
 		.perf_worst(debug_perf_worst_sync),
+		.bg_perf(64'd0),
 		.perf_prof(debug_perf_prof_sync),
 		.prof_fine_base(debug_prof_fine_sync),
 		.trace_bus(debug_trace_shadow),

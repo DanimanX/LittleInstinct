@@ -43,6 +43,7 @@ module ki_pocket_top (
 	output wire [31:0] target_dataslot_bridgeaddr,
 	output wire [31:0] target_dataslot_length,
 	output wire [31:0] disk_bridge_rd_data,
+	output wire [31:0] perf_log_rd_data,   // V245: bridge 0x5000_0000
 
 	// APF pad
 	input  wire [31:0] pad_key,
@@ -161,6 +162,7 @@ module ki_pocket_top (
 		.target_dataslot_bridgeaddr (target_dataslot_bridgeaddr),
 		.target_dataslot_length     (target_dataslot_length),
 		.disk_bridge_rd_data        (disk_bridge_rd_data),
+		.perf_log_rd_data           (perf_log_rd_data),
 		.pad_key                    (pad_key),
 		.apf_dataslot_complete      (apf_dataslot_complete),
 		.ref_pll_locked             (pll_locked),

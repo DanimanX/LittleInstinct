@@ -127,6 +127,11 @@ module ki_debug_screen #(
   // Gameplay slowdowns are occasional, so the live row usually shows a good
   // frame.
   input  wire [223:0] perf_worst,
+  // V241 (Pocket): KI1 background accelerator census for the LIVE game
+  // frame, {WB, BN, BM, BB} 16 bits each. Shown on Perf rows 10-11 in place
+  // of the slowest frame's UW/UF/MD/LM. Leave at 0 where there is no
+  // accelerator.
+  input  wire  [63:0] bg_perf,
   input  wire [335:0] perf_prof,
   // Which coarse bucket F0..F7 cover. Latched with perf_prof in the CPU, so
   // the header digit always describes the frame the numbers came from.
@@ -380,7 +385,8 @@ module ki_debug_screen #(
     input logic  [3:0] row,
     input logic  [4:0] column,
     input logic [223:0] p,
-    input logic [223:0] w
+    input logic [223:0] w,
+    input logic  [63:0] b
   );
     logic [15:0] f [0:13];
     logic  [3:0] r;
@@ -496,6 +502,16 @@ module ki_debug_screen #(
       // V233/V236: 3L and 3W both read ~0000 on the Pocket, so row 14 carries
       // ID (the live frame's idle cycles, see ki_cpu_core's field 9) beside
       // FP (game frames per 5.37 s window).
+      // V241: rows 10-11 (the slowest frame's UW UF / MD LM, little used
+      // since the accelerator) carry the LIVE frame's accelerator census:
+      // BB busy and BM waiting on SDRAM (x256 cycles, read against CY on
+      // row 1), BN starts and WB CPU line write-backs (counts).
+      if (row == 4'd10)
+        perf_char = (column < 5'd8) ? perf_field(column, 5'd0, "B", "B", b[15:0])
+                                    : perf_field(column, 5'd8, "B", "M", b[31:16]);
+      if (row == 4'd11)
+        perf_char = (column < 5'd8) ? perf_field(column, 5'd0, "B", "N", b[47:32])
+                                    : perf_field(column, 5'd8, "W", "B", b[63:48]);
       if (row == 4'd14) begin
         perf_char = (column < 5'd8)
                   ? perf_field(column, 5'd0, "I", "D", p[9*16 +: 16])
@@ -1360,7 +1376,7 @@ module ki_debug_screen #(
       case (page)
         2'd1: character = trace_char(v_count[7:4], h_count[8:4],
                                      trace_bus, trace_valid);
-        2'd2: character = perf_char(v_count[7:4], h_count[8:4], perf, perf_worst);
+        2'd2: character = perf_char(v_count[7:4], h_count[8:4], perf, perf_worst, bg_perf);
         2'd3: character = prof_char(v_count[7:4], h_count[8:4], perf_prof, prof_fine_base);
         default: character = screen_char(v_count[7:4], h_count[8:4],
                                          diagnostic_snapshot, bist_snapshot);
