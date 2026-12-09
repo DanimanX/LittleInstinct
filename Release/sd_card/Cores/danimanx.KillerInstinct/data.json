@@ -31,6 +31,18 @@
                 "extensions": [
                     "img"
                 ]
+            },
+            {
+                "name": "Perf log",
+                "id": 10,
+                "required": false,
+                "parameters": "0xA4",
+                "nonvolatile": true,
+                "extensions": [
+                    "sav"
+                ],
+                "size_maximum": "0x800",
+                "address": "0x50000000"
             }
         ]
     }
