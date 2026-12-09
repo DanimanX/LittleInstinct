@@ -29,6 +29,26 @@ run tb_pk_io_paths \
 	tests/sim/dcfifo_model.sv tests/sim/tb_pk_io_paths.sv \
 	src/fpga/pocket_rtl/pk_io.sv
 
+run tb_game_select_ki1 -DW_NONE \
+	tests/sim/dcfifo_model.sv tests/sim/tb_game_select.sv \
+	src/fpga/pocket_rtl/pk_io.sv
+
+run tb_game_select_ki2_swapped -DWRITE_KI2_SWAP \
+	tests/sim/dcfifo_model.sv tests/sim/tb_game_select.sv \
+	src/fpga/pocket_rtl/pk_io.sv
+
+run tb_game_select_rom_ki2 -DROM_KI2 \
+	tests/sim/dcfifo_model.sv tests/sim/tb_game_select.sv \
+	src/fpga/pocket_rtl/pk_io.sv
+
+run tb_game_select_rom_ki1 -DROM_KI1 \
+	tests/sim/dcfifo_model.sv tests/sim/tb_game_select.sv \
+	src/fpga/pocket_rtl/pk_io.sv
+
+run tb_game_select_ki2 -DWRITE_KI2 \
+	tests/sim/dcfifo_model.sv tests/sim/tb_game_select.sv \
+	src/fpga/pocket_rtl/pk_io.sv
+
 run tb_disk_batch \
 	tests/sim/dcfifo_model.sv tests/sim/tb_disk_batch.sv \
 	src/fpga/pocket_rtl/pk_io.sv

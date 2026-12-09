@@ -108,7 +108,12 @@ module pk_io #(
 	output reg  [63:0] img_size = 64'd131076608,
 
 	output wire        overflow,           // sticky: a bridge write found the FIFO full
-	output wire [31:0] debug_disk_info
+	output wire [31:0] debug_disk_info,
+	// Live game selector (bit 0 of the 0xF0000010 register OR the game_select
+	// input). The selector word emitted at S_SEL is sampled once, at PLL lock,
+	// which is BEFORE APF applies the instance's memory_writes, so consumers
+	// must use this live bit rather than the latched word alone.
+	output wire        game_ki2_o
 );
 	localparam integer ROM_WORDS = ROM_BYTES / 4;          // bridge words (4 bytes each)
 	localparam [26:0]  ROM_BYTES_27 = ROM_BYTES[26:0];
@@ -208,6 +213,7 @@ module pk_io #(
 	end
 
 	reg [2:0]  upd_sync = 3'd0;
+	reg        upd_seen = 1'b0;   // APF reported the disk slot size
 	reg        disk_req_tog = 1'b0;
 	reg        disk_is_write = 1'b0;
 	reg [2:0]  disk_done_sync = 3'd0;
@@ -277,6 +283,35 @@ module pk_io #(
 			menu_reset_tog_74a <= ~menu_reset_tog_74a;
 		end
 	end
+
+	// Game selector register (0xF0000010). The KI2 instance JSON writes 1 here
+	// through "memory_writes", which APF applies during boot before any data
+	// slot loads, so the bit is stable long before S_SEL emits the selector.
+	// Without it the core always ran as KI1: ki_ata reported KI1's capacity,
+	// geometry and model string, and KI2's boot stalled on the disk (SR:80).
+	// Any nonzero value selects KI2: this core sets bridge_endian_little, and
+	// whether APF byte-swaps memory_writes values too is undocumented, so a
+	// written 1 may land in bit 24 rather than bit 0 (V238 showed K1 on KI2).
+	//
+	// Second, independent detector: the boot ROM streams through this bridge
+	// into the ROM slot (data.json address 0), and KI1 v1.5d and KI2 v1.4
+	// differ at file offset 0x388 (KI1 0x0ff0012f, KI2 0x0ff00131 as seen on
+	// bridge_wr_data with little-endian bridge). An exact match on the KI2
+	// word selects KI2 even if the Pocket never applies memory_writes.
+	localparam [31:0] KI2_FP_ADDR = 32'h0000_0388;
+	localparam [31:0] KI2_FP_WORD = 32'h0ff0_0131;
+	reg game_ki2_74a = 1'b0;
+	reg rom_ki2_74a  = 1'b0;
+	always @(posedge clk_74a) begin
+		if (bridge_wr && (bridge_addr == 32'hF0000010))
+			game_ki2_74a <= (bridge_wr_data != 32'd0);
+		if (bridge_wr && (bridge_addr == KI2_FP_ADDR))
+			rom_ki2_74a <= (bridge_wr_data == KI2_FP_WORD);
+	end
+	reg  [1:0]  game_ki2_sync = 2'b00;   // quasi-static, two-flop sync into clk
+	always @(posedge clk) game_ki2_sync <= {game_ki2_sync[0], game_ki2_74a | rom_ki2_74a};
+	wire [15:0] game_sel_eff = game_select | {15'd0, game_ki2_sync[1]};
+	assign game_ki2_o = game_sel_eff[0];
 
 	always @(posedge clk_74a) begin
 		req_sync_74a <= {req_sync_74a[1:0], disk_req_tog};
@@ -378,10 +413,11 @@ module pk_io #(
 		disk_done_sync <= {disk_done_sync[1:0], done_tog_74a};
 
 		if (upd_sync[2] != upd_sync[1]) begin
+			upd_seen <= 1'b1;
 			if (upd_size_74a >= 32'd512)
 				img_size <= {32'd0, upd_size_74a};
 			else
-				img_size <= game_select[0] ? DEFAULT_KI2_SIZE : DEFAULT_KI1_SIZE;
+				img_size <= game_sel_eff[0] ? DEFAULT_KI2_SIZE : DEFAULT_KI1_SIZE;
 			img_mounted <= 1'b1;
 		end
 
@@ -394,7 +430,7 @@ module pk_io #(
 			sd_ack         <= 1'b0;
 			disk_active    <= 1'b0;
 			disk_is_write  <= 1'b0;
-			img_size       <= game_select[0] ? DEFAULT_KI2_SIZE : DEFAULT_KI1_SIZE;
+			img_size       <= game_sel_eff[0] ? DEFAULT_KI2_SIZE : DEFAULT_KI1_SIZE;
 			img_mounted        <= 1'b0;
 			img_mounted_sent   <= 1'b0;
 			loader_end_latched <= 1'b0;
@@ -410,8 +446,12 @@ module pk_io #(
 			disk_active    <= 1'b0;
 			disk_is_write  <= 1'b0;
 		end else begin
-			if (img_size < 64'd512) begin
-				img_size <= game_select[0] ? DEFAULT_KI2_SIZE : DEFAULT_KI1_SIZE;
+			// Until APF reports the disk slot's real size, follow the live
+			// selector: the KI2 memory_write lands after loader_reset has
+			// released, so a size sampled at reset would stay KI1's and
+			// ki_ata would abort every KI2 read past sector 256009.
+			if (!upd_seen || img_size < 64'd512) begin
+				img_size <= game_sel_eff[0] ? DEFAULT_KI2_SIZE : DEFAULT_KI1_SIZE;
 			end
 			status <= 128'd0;
 
@@ -471,7 +511,7 @@ module pk_io #(
 			S_SEL: begin
 				ioctl_index    <= 16'h0000;
 				ioctl_addr     <= 27'd0;
-				ioctl_dout     <= game_select;
+				ioctl_dout     <= game_sel_eff;
 				ioctl_wr       <= 1'b1;
 				ioctl_download <= 1'b1;
 				st             <= S_DIP;
