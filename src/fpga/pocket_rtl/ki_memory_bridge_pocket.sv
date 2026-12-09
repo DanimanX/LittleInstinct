@@ -1348,9 +1348,17 @@ module ki_memory_bridge #(
                 cpu_pending   <= 1'b0;
               end
             end else if (bg_stub_hit) begin
+              // This is a cache-line fill with code in it, so it owes the
+              // instruction cache the same grant every other fill gives it:
+              // cpu_instrcache starts the fill on fill_grant (ram_grant AND
+              // ram_active) and writes the tag valid at ram_done whatever
+              // happened to the beats. Without the grant it marks the line
+              // valid with four beats that only existed on the wire, and the
+              // CPU executes whatever the RAM slot held before.
               automatic logic [8:0] stub_off = active_address[8:0] - 9'h1a0;
               bg_stub_line <= stub_off[6:5];
               bg_stub_beat <= 2'd0;
+              cpu_grant    <= 1'b1;
               state        <= BG_STUB_RETURN;
             end else if (io_selected) begin
               io_request <= 1'b1;
