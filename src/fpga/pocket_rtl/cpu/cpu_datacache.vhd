@@ -21,6 +21,10 @@ entity cpu_datacache is
       -- with the line's written bytes tracked beside its tag. Needs
       -- SKIP_FILL. See "PARTIAL FRAMEBUFFER STORES" in the architecture.
       FB_PARTIAL    : boolean := false;
+      -- cache 0x1D (not an R4600 op): write back and invalidate every line
+      -- of a framebuffer page in the cache, in hardware. See "SWEEPING THE
+      -- FRAMEBUFFER" in the architecture.
+      FB_SWEEP      : boolean := false;
       -- A write-back followed by an ALLOC does not wait for the clk1x side to
       -- take the line (WRITEBACKDONE); see there. Needs the line's mask
       -- latched with its words, which cpu.vhd does.
@@ -674,7 +678,12 @@ architecture arch of cpu_datacache is
       -- too.
       TAIL_WAIT,
       TAIL_ANS,
-      TAIL_STORE
+      TAIL_STORE,
+      -- FB_SWEEP: read set sweep_set's two tags (port a), judge them, and
+      -- write the invalidation of the clean framebuffer ways.
+      SWEEP_RD,
+      SWEEP_CHK,
+      SWEEP_WR
    );
    signal state : tstate := IDLE;
 
@@ -730,6 +739,15 @@ architecture arch of cpu_datacache is
    signal tag_data_cmd     : std_logic_vector(57 downto 0) := (others => '0');
    -- Which ways a command, fill or clear tag write goes to.
    signal tag_way_cmd      : std_logic_vector(1 downto 0) := "00";
+
+   -- FB_SWEEP. fb_seen: a framebuffer line may have entered the cache since
+   -- the last sweep, so the next one has work. sweep_wb: the write-back in
+   -- progress is the sweep's, and returns to SWEEP_RD for the same set.
+   signal fb_seen          : std_logic := '0';
+   signal sweep_set        : unsigned(SET_BITS - 1 downto 0) := (others => '0');
+   signal sweep_wb         : std_logic := '0';
+   signal tag_q_a          : t_tag;
+   signal sw_fb            : std_logic_vector(1 downto 0);
 
    -- slow
    signal slow       : unsigned(3 downto 0) := (others => '0');
@@ -1007,7 +1025,7 @@ begin
 
    ------------------ tags
 
-   tag_address_a  <= tag_addr_cmd when (tag_wren_cmd = '1') else
+   tag_address_a  <= tag_addr_cmd when (tag_wren_cmd = '1' or (FB_SWEEP and state = SWEEP_RD)) else
                      std_logic_vector(tag_addr_1(IDX_HI downto 5));
    tag_address_b  <= std_logic_vector(tag_addr(IDX_HI downto 5));
 
@@ -1039,6 +1057,7 @@ begin
          address_a   => tag_address_a,
          data_a      => tag_wdata(w),
          wren_a      => tag_wren_w(w),
+         q_a         => tag_q_a(w),
 
          clock_b     => clk93,
          clken_b     => ce_fetch,
@@ -1122,6 +1141,29 @@ begin
                  '0' when (tag_w(0)(20) = '0') else
                  '1' when (tag_w(1)(20) = '0') else
                  not pred_way;
+
+   -- SWEEPING THE FRAMEBUFFER (FB_SWEEP). An engine outside the CPU that
+   -- draws into the framebuffer (ki_bg_accel) writes SDRAM, which a line in
+   -- this cache would later overwrite if it was dirtied before the engine's
+   -- work was queued, or contradict if it was read before. So the code that
+   -- queues work first runs cache 0x1D: every framebuffer line here is
+   -- written back if dirty and invalidated. The bridge then holds every CPU
+   -- access to the framebuffer while the engine has work, so what the CPU
+   -- does after is ordered after it.
+   --
+   -- The 256 sets are walked through tag port a, otherwise only ever
+   -- written (SWEEP_RD reads it, SWEEP_CHK judges both ways), and a dirty way
+   -- goes through the ordinary write-back states and comes back to its set.
+   -- Two cycles a set, three with an invalidation: ~600 cycles. fb_seen
+   -- skips the walk when no framebuffer access has reached the cache since
+   -- the last one, which between two queued triangles is the common case.
+   -- The read-ahead copy is dropped (it may be a framebuffer line read before
+   -- the work), and a landing line (tail) finishes first.
+   gsweep : for w in 0 to 1 generate
+      sw_fb(w) <= '1' when (FB_SWEEP and tag_q_a(w)(20) = '1' and
+                            unsigned(tag_q_a(w)(19 downto 0)) >= x"00030" and
+                            unsigned(tag_q_a(w)(19 downto 0)) <= x"0007D") else '0';
+   end generate;
 
    index_op   <= '1' when (CacheCommandEna = '1' and
                            (CacheCommand = 5x"01" or CacheCommand = 5x"05" or
@@ -1431,6 +1473,7 @@ begin
                         '1' when (CacheCommandEna = '1' and CacheCommand = 5x"11") else
                         '1' when (CacheCommandEna = '1' and CacheCommand = 5x"15") else
                         '1' when (CacheCommandEna = '1' and CacheCommand = 5x"19") else
+                        '1' when (FB_SWEEP and CacheCommandEna = '1' and CacheCommand = 5x"1D") else
                         '0';
 
    process (clk93)
@@ -1473,6 +1516,9 @@ begin
          end if;
          CachecommandDone  <= '0';
          tag_wren_cmd      <= '0';
+         if (FB_SWEEP and state = IDLE and (read_ena = '1' or write_ena = '1') and RW_fb = '1') then
+            fb_seen <= '1';
+         end if;
          wb_done           <= '0';
          writeTagEna       <= '0';
 
@@ -1978,6 +2024,21 @@ begin
                               tag_data_cmd   <= hit_bytes & hit_absent & "01" & std_logic_vector(RW_addr(31 downto 12));
                            end if;
 
+                        when 5x"1D" => -- framebuffer sweep (FB_SWEEP)
+                           if (FB_SWEEP and fb_seen = '1') then
+                              state        <= SWEEP_RD;
+                              fb_seen      <= '0';
+                              sweep_set    <= (others => '0');
+                              tag_addr_cmd <= (others => '0');
+                              if (READ_AHEAD) then
+                                 if (ra_state = RA_FLIGHT and ra_done = '0') then
+                                    ra_poison <= '1';
+                                 else
+                                    ra_state  <= RA_NONE;
+                                 end if;
+                              end if;
+                           end if;
+
                         when others => state <= IDLE;
                      end case;
 
@@ -2176,6 +2237,10 @@ begin
                         if (writeMode = '1' and force_wb = '1') then
                            isWB <= '1';
                         end if;
+                     elsif (FB_SWEEP and sweep_wb = '1') then
+                        -- Back to the same set: its other way may be one too.
+                        sweep_wb          <= '0';
+                        state             <= SWEEP_RD;
                      else
                         state             <= IDLE;
                         CachecommandDone  <= isCommand;
@@ -2185,6 +2250,59 @@ begin
                   
                when COMMANDPROCESS =>
                   state <= COMMANDDONE;
+
+               when SWEEP_RD =>
+                  -- Port a reads tag_addr_cmd = sweep_set this cycle.
+                  if (tail = '0') then
+                     state <= SWEEP_CHK;
+                  end if;
+
+               when SWEEP_CHK =>
+                  if ((sw_fb(0) = '1' and tag_q_a(0)(21) = '1') or
+                      (sw_fb(1) = '1' and tag_q_a(1)(21) = '1')) then
+                     -- One dirty way: write it back and invalidate it. The
+                     -- tag write goes out in WRITEBACK1ADDR, at sweep_set.
+                     tag_wren_cmd  <= '1';
+                     tag_data_cmd  <= (others => '0');
+                     tag_read_addr <= "0" & sweep_set & "00000";
+                     sweep_wb      <= '1';
+                     state         <= WRITEBACK1ADDR;
+                     if (sw_fb(0) = '1' and tag_q_a(0)(21) = '1') then
+                        data_way       <= '0';
+                        tag_way_cmd    <= "01";
+                        writeback_addr <= unsigned(tag_q_a(0)(19 downto TAG_LO)) & sweep_set & "00000";
+                        wb_mask        <= wb_q(tag_q_a(0)(25 downto 22), tag_q_a(0)(57 downto 26));
+                        wb_bytes       <= wb_b(tag_q_a(0)(25 downto 22), tag_q_a(0)(57 downto 26));
+                     else
+                        data_way       <= '1';
+                        tag_way_cmd    <= "10";
+                        writeback_addr <= unsigned(tag_q_a(1)(19 downto TAG_LO)) & sweep_set & "00000";
+                        wb_mask        <= wb_q(tag_q_a(1)(25 downto 22), tag_q_a(1)(57 downto 26));
+                        wb_bytes       <= wb_b(tag_q_a(1)(25 downto 22), tag_q_a(1)(57 downto 26));
+                     end if;
+                  elsif (sw_fb /= "00") then
+                     -- Clean framebuffer ways only: invalidate them together.
+                     tag_wren_cmd <= '1';
+                     tag_way_cmd  <= sw_fb;
+                     tag_data_cmd <= (others => '0');
+                     state        <= SWEEP_WR;
+                  elsif (sweep_set = 2**SET_BITS - 1) then
+                     state        <= COMMANDDONE;
+                  else
+                     sweep_set    <= sweep_set + 1;
+                     tag_addr_cmd <= std_logic_vector(sweep_set + 1);
+                     state        <= SWEEP_RD;
+                  end if;
+
+               when SWEEP_WR =>
+                  -- The invalidation is written this cycle, at sweep_set.
+                  if (sweep_set = 2**SET_BITS - 1) then
+                     state        <= COMMANDDONE;
+                  else
+                     sweep_set    <= sweep_set + 1;
+                     tag_addr_cmd <= std_logic_vector(sweep_set + 1);
+                     state        <= SWEEP_RD;
+                  end if;
                   
                when COMMANDDONE =>
                   state             <= IDLE;

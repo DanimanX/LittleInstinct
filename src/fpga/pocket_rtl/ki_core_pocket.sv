@@ -1346,6 +1346,7 @@ wire [24:0] controller_fast_addr;
 wire        controller_fast_valid;
 
 wire perf_clear_hold;  // V220, driven by the debug page chord below
+wire [31:0] cpu_prof_pc;   // V247: last retired PC, for ki_perf_log
 ki_cpu_core #(
 	.DEBUG_TRACE(DEBUG_TRACE),
 	.PERF_CENSUS(1),
@@ -1371,6 +1372,9 @@ ki_cpu_core #(
 	// byte enables on DQM, so V228 turns FB_PARTIAL back on.
 	.DCACHE_SKIP_FILL(1),
 	.DCACHE_FB_PARTIAL(1),
+	// V250: cache 0x1D, the framebuffer sweep the floor stub runs before it
+	// queues a triangle on ki_bg_accel.
+	.DCACHE_FB_SWEEP(1),
 	// V229: V228's census still loses CY-RT=0CDF, DC=09C6 of it with the
 	// framebuffer only 010B, so the rest is main RAM. Upstream's defaults,
 	// off on the Pocket since 902cbb3 with no reason recorded: a dirty miss
@@ -1444,6 +1448,7 @@ ki_cpu_core #(
 	.debug_perf_worst(debug_perf_worst),
 	.debug_perf_prof(debug_perf_prof),
 	.debug_prof_fine(debug_prof_fine),
+	.prof_pc_out(cpu_prof_pc),
 	.debug_gpr_s1(),
 	.debug_irq_count(debug_cpu_irq_count),
 	.debug_t2_reload_count(debug_cpu_t2_reload_count),
@@ -2214,6 +2219,7 @@ end else begin : g_no_overlays
 		.bg_params(bridge_perf_bg_params),
 		.bg_arm(bridge_perf_bg_arm),
 		.fp(fps_latched),
+		.prof_pc(cpu_prof_pc),
 		.clk_74a(clk_74a),
 		.bridge_addr(bridge_addr),
 		.bridge_rd(bridge_rd),

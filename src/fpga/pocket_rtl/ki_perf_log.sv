@@ -16,6 +16,14 @@
 //   w6 {armed, y[2:0], k[3:0], fills 0B80, fills 0BA0, stub served}
 //   w7 SG (word read at 0x0803_0B9C)
 // A record whose seq is 0 was never written.
+//
+// V247: a PC sample ring beside it. Every 2^(TIMER_BITS-8) clocks the PC of
+// the last instruction the CPU retired is stored at sample {slot, timer's top
+// 8 bits}: the 256 samples taken while record `slot` accumulates sit with it,
+// so a decoder can profile exactly the records it picks (a stage, a fight).
+// 16 K samples x 32 bits, 52 M10K. Read at bridge offset 0x10000 + 4*i.
+// A time sample, not an instruction count: a stalled instruction is weighted
+// by its stall, which is what a frame's time is spent on.
 module ki_perf_log #(
   parameter int TIMER_BITS = 26   // a record every 2^TIMER_BITS clocks
 ) (
@@ -25,13 +33,15 @@ module ki_perf_log #(
   input  wire [135:0] bg_params,    // {dst, src_fb, tile_base, mode, y, k}
   input  wire  [63:0] bg_arm,       // {SG, AR}
   input  wire  [15:0] fp,
+  input  wire  [31:0] prof_pc,
 
   input  wire         clk_74a,
   input  wire  [31:0] bridge_addr,
   input  wire         bridge_rd,
-  output logic [31:0] bridge_rd_data = 32'd0
+  output wire  [31:0] bridge_rd_data
 );
   (* ramstyle = "M10K, no_rw_check" *) logic [31:0] ring [0:511];
+  (* ramstyle = "M10K, no_rw_check" *) logic [31:0] pcs  [0:16383];
 
   // Unwritten records read as zero, so the decoder can tell them apart.
   initial for (int i = 0; i < 512; i++) ring[i] = 32'd0;
@@ -60,6 +70,11 @@ module ki_perf_log #(
   end
 
   always_ff @(posedge clk) begin
+    if (timer[TIMER_BITS-9:0] == '0)
+      pcs[{slot, timer[TIMER_BITS-1 -: 8]}] <= prof_pc;
+  end
+
+  always_ff @(posedge clk) begin
     timer <= timer + 1'b1;
     if (reset) begin
       slot <= 6'd0;
@@ -81,10 +96,18 @@ module ki_perf_log #(
 
   // Latched on bridge_rd, as pk_io answers the disk window (see its wr_buf):
   // the host samples rd_data after it has moved bridge_addr on.
+  // One read register per RAM, so each infers as a plain M10K port; the
+  // window bit picks between them after.
+  logic [31:0] ring_q = 32'd0, pcs_q = 32'd0;
+  logic        sel_pcs = 1'b0;
   always_ff @(posedge clk_74a) begin
-    if (bridge_rd)
-      bridge_rd_data <= ring[bridge_addr[10:2]];
+    if (bridge_rd) begin
+      ring_q  <= ring[bridge_addr[10:2]];
+      pcs_q   <= pcs[bridge_addr[15:2]];
+      sel_pcs <= bridge_addr[16];
+    end
   end
+  assign bridge_rd_data = sel_pcs ? pcs_q : ring_q;
 endmodule
 
 `default_nettype wire

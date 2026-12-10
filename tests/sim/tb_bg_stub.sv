@@ -331,6 +331,14 @@ module tb_bg_stub;
   endtask
 
 
+  task automatic load_line(input logic [31:0] addr, input logic [31:0] words [0:7]);
+    automatic int w = word_of(addr);
+    for (int k = 0; k < 8; k++) begin
+      mem[w + 2*k]     = words[k][15:0];
+      mem[w + 2*k + 1] = words[k][31:16];
+    end
+  endtask
+
   // ---------------------------------------------------------------- the test
   logic [31:0] rd;
 
@@ -511,6 +519,229 @@ module tb_bg_stub;
           if (mem[dst + y*320 + x] !== (((y*320 + x) & 16'hffff) ^ 16'h5a5a))
             bad_px = 1;
       check("accel: uncompressed copy lands in the framebuffer", !bad_px);
+    end
+
+
+    // 7. V249: KI1's sky copy, 0x88018C98, handed to the panorama mode.
+    //    7a: the eight lines arm from 0x0801_8D60's own code and are then
+    //    served patched; 7b/7c: the copy itself, wrap and no wrap, runs
+    //    without the CPU waiting, while a CPU access to a row it has not
+    //    written yet is held until it has, and scanout keeps going.
+    begin : pano
+      automatic int    W = 600;
+      automatic int    src = word_of(32'h0820_0000);
+      automatic int    dst_y = 75, rows = 104;
+      automatic logic [31:0] v1 = 32'h8820_0000;
+      automatic logic [31:0] v0 = 32'h8003_0000 + dst_y*640;
+      automatic int    timeout, vid_during, busy_cycles;
+      automatic bit    bad_px;
+      automatic logic [31:0] held_addr;
+      automatic bit    held_ok;
+      load_line(32'h08018d60, '{32'h24c6fec0, 32'h00063040, 32'h240a0014, 32'h00004012, 32'h00084040, 32'h00681821, 32'h01402025, 32'h6865000f});
+      load_line(32'h08018d80, '{32'h6c650008, 32'h2484ffff, 32'h24420020, 32'hfc45ffe0, 32'h68650017, 32'h6c650010, 32'h24630020, 32'hfc45ffe8});
+      load_line(32'h08018da0, '{32'h6865ffff, 32'h6c65fff8, 32'hfc45fff0, 32'h68650007, 32'h6c650000, 32'h1480fff1, 32'hfc45fff8, 32'h24e7ffff});
+      load_line(32'h08018dc0, '{32'h14e0ffed, 32'h00661821, 32'h8fbf0000, 32'h8faa0004, 32'h8fab0008, 32'h8fac000c, 32'h03e00008, 32'h27bd0010});
+      load_line(32'h08018e20, '{32'h00a09025, 32'h00052840, 32'h000b5840, 32'h000c6040, 32'h00832021, 32'h1140001b, 32'h00a32821, 32'h01207025});
+      load_line(32'h08018e40, '{32'h6886000f, 32'h6c860008, 32'h25ceffff, 32'h24420008, 32'h24840008, 32'h15c0fffa, 32'hfc46fff8, 32'h008b2021});
+      load_line(32'h08018e60, '{32'h01407025, 32'h68a6000f, 32'h6ca60008, 32'h25ceffff, 32'h24420008, 32'h24a50008, 32'h15c0fffa, 32'hfc46fff8});
+      load_line(32'h08018e80, '{32'h24e7ffff, 32'h14e0ffed, 32'h00ac2821, 32'h8fbf0000, 32'h8faa0004, 32'h8fab0008, 32'h8fac000c, 32'h03e00008});
+      reset = 1'b1;
+      repeat (4) @(negedge clk);
+      reset = 1'b0;
+      repeat (4) @(negedge clk);
+      do_fill(32'h0801_8d60, "sky 8D60 before arming: the game's code",
+              64'h00063040_24c6fec0, 64'h00004012_240a0014, 64'h00681821_00084040, 64'h6865000f_01402025);
+      do_fill(32'h0801_8d60, "sky 8D60 armed: patched",
+              64'h00063040_24c6fec0, 64'h00004012_240a0014, 64'h00681821_00084040, 64'h8d040224_3c08b000);
+      do_fill(32'h0801_8da0, "sky 8DA0 armed: patched",
+              64'had0b0228_ad030208, 64'had060210_ad00022c, 64'had070214_ad020218, 64'had00023c_0a006372);
+      do_fill(32'h0801_8e80, "sky 8E80 armed: patched",
+              64'h00000000_00000000, 64'h8fbf0000_00000000, 64'h8fab0008_8faa0004, 64'h03e00008_8fac000c);
+      do_fill(32'h0801_8ea0, "sky 8EA0: past the patch, the game's code",
+              64'hdeaddead_deaddead, 64'hdeaddead_deaddead,
+              64'hdeaddead_deaddead, 64'hdeaddead_deaddead);
+
+      // The panorama: rows of W+4 pixels, the last four repeating the first.
+      for (int r = 0; r < rows; r++)
+        for (int c = 0; c < W + 4; c++)
+          mem[src + r*(W+4) + c] = {r[7:0], 8'h00} ^ ((c % W) * 16'd37);
+
+      for (int pass = 0; pass < 2; pass++) begin
+        // The routine's arithmetic, as the game runs it before each loop.
+        automatic int a0 = (pass == 0) ? 450 : 100;   // wrap, then no wrap
+        automatic int t0 = W - a0;
+        automatic int n1 = (pass == 0) ? (t0 >> 2) + 1 : 80;
+        automatic int n2 = 80 - n1;
+        automatic logic [31:0] p1 = v1 + a0*2;
+        automatic logic [31:0] p2 = v1 + (4*n1 - t0)*2;
+        automatic logic [31:0] s1 = ((W + 4) - 4*n1) * 2;
+        automatic logic [31:0] s2 = ((W + 4) - 4*n2) * 2;
+        automatic string nm = (pass == 0) ? "sky wrap" : "sky no wrap";
+        for (int i = 0; i < (rows + 2)*320; i++) mem[(32'h30000 >> 1) + (dst_y - 1)*320 + i] = 16'hdead;
+        cpu_write32(32'h1000_0200, p1, {nm, ": P1"});
+        cpu_write32(32'h1000_0208, p2, {nm, ": P2"});
+        cpu_write32(32'h1000_0228, n1, {nm, ": N1"});
+        cpu_write32(32'h1000_022c, n2, {nm, ": N2"});
+        cpu_write32(32'h1000_0210, s1, {nm, ": S1"});
+        cpu_write32(32'h1000_0218, v0, {nm, ": dst"});
+        cpu_write32(32'h1000_0214, rows, {nm, ": rows"});
+        cpu_write32(32'h1000_023c, s2, {nm, ": S2 + GO"});
+        repeat (3) @(negedge clk);
+        check({nm, ": GO returns with the copy still running"}, dut.bg_busy);
+
+        // A load from the copy's last row: held until that row is written.
+        held_addr = 32'h0003_0000 + (dst_y + rows - 1)*640 + 64;
+        @(negedge clk);
+        cpu_address = held_addr; cpu_rnw = 1'b1; cpu_req64 = 1'b0;
+        cpu_size = 3'd2; cpu_request = 1'b1;
+        @(negedge clk);
+        cpu_request = 1'b0;
+        video_address = 28'h006_0000;
+        video_request = 1'b1;
+        timeout = 0; vid_during = 0; busy_cycles = 0; held_ok = 1;
+        while (dut.bg_busy && (timeout < 4_000_000)) begin
+          @(negedge clk);
+          timeout = timeout + 1;
+          busy_cycles = busy_cycles + 1;
+          if (video_done) vid_during = vid_during + 1;
+          if (cpu_done && (dut.u_bg_accel.dst_cur[28:0] <= held_addr[28:0]))
+            held_ok = 0;
+        end
+        video_request = 1'b0;
+        while (!cpu_done && (timeout < 4_000_000)) begin
+          @(negedge clk);
+          timeout = timeout + 1;
+        end
+        $display("---- %s: busy %0d cycles, scanout served %0d times meanwhile",
+                 nm, busy_cycles, vid_during);
+        check({nm, ": the copy finishes"}, !dut.bg_busy);
+        check({nm, ": a load from an unwritten row waits for it"}, held_ok && cpu_done);
+        check({nm, ": scanout is served while it runs"}, vid_during > busy_cycles / 200);
+        bad_px = 0;
+        for (int r = 0; r < rows; r++)
+          for (int x = 0; x < 320; x++) begin
+            automatic int c = (x < 4*n1) ? (a0 + x) : (x - t0);
+            automatic logic [15:0] want = mem[src + r*(W+4) + c];
+            if (mem[(32'h30000 >> 1) + (dst_y + r)*320 + x] !== want) begin
+              if (!bad_px)
+                $display("      row %0d x %0d: got %04h want %04h", r, x,
+                         mem[(32'h30000 >> 1) + (dst_y + r)*320 + x], want);
+              bad_px = 1;
+            end
+          end
+        check({nm, ": every pixel of every row"}, !bad_px);
+        check({nm, ": rows above and below untouched"},
+              (mem[(32'h30000 >> 1) + (dst_y - 1)*320 + 5] === 16'hdead) &&
+              (mem[(32'h30000 >> 1) + (dst_y + rows)*320 + 5] === 16'hdead));
+      end
+    end
+
+    // ------------------------------------------------------------------
+    // V250: KI1's floor span routines handed to the triangle queue. The
+    // entry lines are patched once their own code has been seen, the stub
+    // is served at 0x0FFF_F000, and one frame of Orchid's rooftop floor,
+    // queued as the stub queues it, must leave the framebuffer exactly as
+    // the routines do (tests/sim/gen_floor_ref.py runs them).
+    begin : floor
+      localparam int NCMD_MAX = 256;
+      logic [31:0] cmds [0:NCMD_MAX*12-1];
+      logic [15:0] want_fb [0:(32'h7d800 - 32'h30000)/2 - 1];
+      int ncmd, bad, first_bad, cyc, timeout;
+      bit  fb_read_held;
+      logic [31:0] d;
+
+      for (int i = 0; i < NCMD_MAX*12; i++) cmds[i] = 32'hffff_ffff;
+      $readmemh("build/sim/obj_bg_stub/floor_cmds.hex", cmds);
+      $readmemh("build/sim/obj_bg_stub/floor_fb.hex", want_fb);
+      ncmd = 0;
+      while ((ncmd < NCMD_MAX) && (cmds[ncmd*12 + 11] != 32'hffff_ffff)) ncmd++;
+
+      for (int a = 32'h30000; a < 32'h7d800; a += 2) mem[a >> 1] = 16'hdead;
+      for (int a = 32'h0860_f000; a < 32'h0861_0000; a += 2)
+        mem[word_of(a)] = 16'(((longint'(word_of(a)) * 40503) >> 5) & 16'hffff);
+      for (int a = 32'h0803_5000; a < 32'h0803_6000; a += 2)
+        mem[word_of(a)] = 16'(((longint'(word_of(a)) * 40503) >> 5) & 16'hffff);
+
+      load_line(32'h0801c740, '{32'h27bdfffc, 32'h28e100f0, 32'h14200002, 32'hafbf0000,
+                                32'h240700ef, 32'h24e70001, 32'h00a7082a, 32'h1020002c});
+      load_line(32'h0801c820, '{32'h27bdfffc, 32'h28e100f0, 32'h14200002, 32'hafbf0000,
+                                32'h240700ef, 32'h24e70001, 32'h00a7082a, 32'h1020002c});
+      do_fill(32'h0801c740, "floor C740 before arming: the game's code",
+              64'h28e100f0_27bdfffc, 64'hafbf0000_14200002,
+              64'h24e70001_240700ef, 64'h1020002c_00a7082a);
+      do_fill(32'h0801c740, "floor C740 armed: to the stub, t5 = 0",
+              64'h340d0000_0bfffc00, 64'hafbf0000_14200002,
+              64'h24e70001_240700ef, 64'h1020002c_00a7082a);
+      do_fill(32'h0801c820, "floor C820 before arming: the game's code",
+              64'h28e100f0_27bdfffc, 64'hafbf0000_14200002,
+              64'h24e70001_240700ef, 64'h1020002c_00a7082a);
+      do_fill(32'h0801c820, "floor C820 armed: to the stub, t5 = 1",
+              64'h340d0001_0bfffc00, 64'hafbf0000_14200002,
+              64'h24e70001_240700ef, 64'h1020002c_00a7082a);
+      do_fill(32'h0fff_f000, "floor stub line 0",
+              64'h14200002_28e100f0, 64'h240700ef_00000000,
+              64'h00e57023_24e70001, 64'h00000000_19c00027);
+      cpu_write32(32'h0801_c780, 32'h0, "floor: a store into the routine");
+      do_fill(32'h0801c740, "floor C740 after a store into it: the game's code",
+              64'h28e100f0_27bdfffc, 64'hafbf0000_14200002,
+              64'h24e70001_240700ef, 64'h1020002c_00a7082a);
+
+      // The queue: each store may wait while it is full.
+      cyc = 0;
+      for (int c = 0; c < ncmd; c++)
+        for (int k = 0; k < 12; k++) begin
+          automatic logic [31:0] a = (k == 11) ? 32'h1000_027c : (32'h1000_0240 + 4*k);
+          wait (!cpu_done);
+          @(negedge clk);
+          cpu_address = a; cpu_rnw = 1'b0; cpu_req64 = 1'b0; cpu_size = 3'd2;
+          cpu_data_write = {32'd0, cmds[c*12 + k]}; cpu_write_mask = 8'hff;
+          cpu_request = 1'b1;
+          @(negedge clk);
+          cpu_request = 1'b0;
+          timeout = 0;
+          while (!cpu_done && (timeout < 400_000)) begin
+            @(negedge clk);
+            timeout++; cyc++;
+          end
+          if (!cpu_done) begin
+            check("floor: a queue store completes", 1'b0);
+            c = ncmd; break;
+          end
+        end
+      // A framebuffer load waits for every queued triangle.
+      fb_read_held = dut.bg_tri_active;
+      wait (!cpu_done);
+      @(negedge clk);
+      cpu_address = 32'h0003_0000; cpu_rnw = 1'b1; cpu_req64 = 1'b0; cpu_size = 3'd2;
+      cpu_request = 1'b1;
+      @(negedge clk);
+      cpu_request = 1'b0;
+      timeout = 0;
+      while (!cpu_done && (timeout < 4_000_000)) begin
+        @(negedge clk);
+        timeout++;
+      end
+      check("floor: a framebuffer load waits for every queued triangle",
+            fb_read_held && cpu_done && !dut.bg_tri_active);
+      $display("---- floor: the load waited %0d cycles", timeout);
+      timeout = 0;
+      while ((dut.bg_tri_active || dut.bg_busy) && (timeout < 4_000_000)) begin
+        @(negedge clk);
+        timeout++;
+      end
+      $display("---- floor: %0d triangles, done %0d cycles after the last store (%0d spent in stores)",
+               ncmd, timeout, cyc);
+      check("floor: every triangle drawn", !dut.bg_tri_active && !dut.bg_busy && ncmd == 135);
+      bad = 0; first_bad = -1;
+      for (int i = 0; i < (32'h7d800 - 32'h30000)/2; i++)
+        if (mem[(32'h30000 >> 1) + i] !== want_fb[i]) begin
+          if (bad < 8)
+            $display("      fb byte %05h: got %04h want %04h", 32'h30000 + 2*i,
+                     mem[(32'h30000 >> 1) + i], want_fb[i]);
+          bad++;
+        end
+      $display("---- floor: %0d framebuffer pixels differ", bad);
+      check("floor: the framebuffer is the routines' to the pixel", bad == 0);
     end
 
     $display("== %0s (%0d failure(s))",

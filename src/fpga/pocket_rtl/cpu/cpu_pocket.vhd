@@ -24,6 +24,9 @@ entity cpu is
       -- And a PARTIAL store to a framebuffer line, its written bytes tracked
       -- beside the tag. See cpu_datacache.vhd, "PARTIAL FRAMEBUFFER STORES".
       DCACHE_FB_PARTIAL     : boolean := false;
+      -- cache 0x1D writes back and invalidates every framebuffer line in the
+      -- data cache; see cpu_datacache.vhd, "SWEEPING THE FRAMEBUFFER".
+      DCACHE_FB_SWEEP       : boolean := false;
       -- A write-back followed by an ALLOC does not wait for the line to cross;
       -- see cpu_datacache.vhd's WB_EARLY.
       DCACHE_WB_EARLY       : boolean := false;
@@ -4303,7 +4306,7 @@ begin
                         decodeCacheTLBTranslate <= '1';
                         
                         case (to_integer(decSource2)) is
-                           when 16#00# | 16#08# | 16#10# => decodeCacheTLBTranslate <= '0';
+                           when 16#00# | 16#08# | 16#10# | 16#1D# => decodeCacheTLBTranslate <= '0';
                            when others => null;
                         end case;
                         
@@ -4313,6 +4316,7 @@ begin
                            -- explicit cache-fill handshaking is added with the
                            -- cached execution milestone.
                            when 16#00# | 16#01# | 16#05# | 16#08# | 16#09# | 16#0D# | 16#10# | 16#11# | 16#14# | 16#15# | 16#19# => null;
+                           when 16#1D# => if (not DCACHE_FB_SWEEP) then error_instr <= '1'; end if;
                            when others => error_instr <= '1';
                         end case;
 
@@ -5422,6 +5426,7 @@ begin
       LITTLE_ENDIAN => LITTLE_ENDIAN,
       SKIP_FILL     => DCACHE_SKIP_FILL,
       FB_PARTIAL    => DCACHE_FB_PARTIAL,
+      FB_SWEEP      => DCACHE_FB_SWEEP,
       WB_EARLY      => DCACHE_WB_EARLY,
       LOAD_INTERLOCK => LOAD_INTERLOCK,
       STORE_BUFFER  => DCACHE_STORE_BUFFER,
@@ -6462,6 +6467,10 @@ begin
    -- (which lives on the hard disk) has confirmed KI never executes COP1.
    -- error_FPU is wired to cpu_errors, so hardware will say so if it does.
 icpu_FPU : entity work.cpu_FPU
+   generic map
+   (
+      SINGLE_ONLY => true   -- V250: room for the floor engine
+   )
    port map
    (
       clk93             => clk93,         

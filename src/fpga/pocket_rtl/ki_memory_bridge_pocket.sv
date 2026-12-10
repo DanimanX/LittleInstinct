@@ -474,9 +474,14 @@ module ki_memory_bridge #(
   wire download_pop = download_sdram_pop;
 
   wire have_cpu = cpu_pending || cpu_request;
+  // V249: while ki_bg_accel's panorama copy runs beside the CPU, any CPU
+  // access to a framebuffer row it has not finished - a fill, a dirty line
+  // written back, a store - waits for it. Held this way it is not starved
+  // (cpu_starved is built on cpu_turn), so scanout keeps its turn.
+  wire fence_hold;
   // A CPU request IDLE may start now. Every decision below that would start
   // one uses this, so a held request looks to them like no request at all.
-  wire cpu_turn = have_cpu && !cpu_hold;
+  wire cpu_turn = have_cpu && !cpu_hold && !fence_hold;
 
   // ---------------------------------------------------------------- CPU starvation guard
   //
@@ -648,6 +653,13 @@ module ki_memory_bridge #(
   wire  [31:0] bg_mmio_wdata = active_data_write[31:0];
   wire  [31:0] bg_mmio_rdata;
   wire         bg_busy;
+  wire         bg_fence_on;
+  wire  [31:0] bg_fence_lo;
+  wire  [31:0] bg_fence_hi;
+  // V250: the write is to the triangle queue's window, 0x1000_0240..027F.
+  wire         bg_mmio_tri   = active_address[6];
+  wire         bg_tri_active;
+  wire         bg_tri_full;
   wire         bg_mem_req;
   wire         bg_mem_wr;
   wire  [24:0] bg_mem_word_addr;
@@ -662,10 +674,16 @@ module ki_memory_bridge #(
     .clk           (clk),
     .reset         (reset),
     .mmio_wr       (bg_mmio_wr),
+    .mmio_tri      (bg_mmio_tri),
     .mmio_addr     (bg_mmio_addr),
     .mmio_wdata    (bg_mmio_wdata),
     .mmio_rdata    (bg_mmio_rdata),
     .busy          (bg_busy),
+    .fence_on      (bg_fence_on),
+    .fence_lo      (bg_fence_lo),
+    .fence_hi      (bg_fence_hi),
+    .tri_active    (bg_tri_active),
+    .tri_full      (bg_tri_full),
     .dbg_params    (perf_bg_params),
     .mem_req       (bg_mem_req),
     .mem_wr        (bg_mem_wr),
@@ -719,7 +737,9 @@ module ki_memory_bridge #(
         pbg_wb <= pbg_wb + 16'd1;
       if (pbg_cy != 24'hFFFFFF)
         pbg_cy <= pbg_cy + 24'd1;
-      if (cpu_pending && bg_mmio_wait_stall && pbg_bw != 24'hFFFFFF)
+      // V249: BW also counts a CPU access held by the panorama copy's fence.
+      if (((cpu_pending && bg_mmio_wait_stall) || (have_cpu && fence_hold)) &&
+          pbg_bw != 24'hFFFFFF)
         pbg_bw <= pbg_bw + 24'd1;
     end
   end
@@ -728,10 +748,144 @@ module ki_memory_bridge #(
   logic [1:0] bg_stub_line  = 2'd0; // 0..3 for 0x0803_0BA0..0x0803_0C00
   logic [1:0] bg_stub_beat  = 2'd0; // 0..3 qword within 32-byte line
 
-  wire bg_mmio_selected = (active_address[31:6] == 26'h0400_008);
+  // The framebuffer pages are below 0x80000, so 19 bits compare them; an
+  // address with anything set above is outside the fence.
+  // V250: while triangles are queued or drawn, every CPU access to either
+  // framebuffer page waits, and so does KI1's page flip (vram_control,
+  // 0x1000_0080): a page is not shown before the engine is done with it.
+  wire fence_fb   = (active_address[31:19] == 13'd0) &&
+                    (active_address[18:0] >= 19'h3_0000) && (active_address[18:0] < 19'h7_d800);
+  wire fence_flip = !active_rnw && (active_address == 32'h1000_0080) && (bg_busy || bg_tri_active);
+  assign fence_hold = (bg_fence_on && (active_address[31:19] == 13'd0) &&
+                       (active_address[18:0] >= bg_fence_lo[18:0]) &&
+                       (active_address[18:0] <  bg_fence_hi[18:0])) ||
+                      (bg_tri_active && fence_fb) || fence_flip;
+
+  // V249: KI1's sky copy (0x88018C98) handed to ki_bg_accel's panorama mode.
+  // Its two copy loops are replaced in the instruction cache by code that
+  // flushes the D-cache, writes the loop's live registers to the MMIO window
+  // and starts the copy without waiting; the routine's own clipping and wrap
+  // arithmetic still run. Eight lines are served whole, the game's words
+  // around the patches included (tools: the words are the v1.5D program's):
+  //   0x0801_8D60..0x0801_8DDF  no-wrap loop  (patched 8D78..8DC4)
+  //   0x0801_8E20..0x0801_8E9F  wrap loops    (patched 8E3C..8E88)
+  // Armed when line 8D60 arrives from SDRAM with the game's `or a0,t2,zero`
+  // at 8D78, disarmed by any CPU store into either range.
+  logic       pano_sig_ok = 1'b0;
+  logic       stub_pano   = 1'b0;   // BG_STUB_RETURN serves the pano ROM
+  logic [2:0] pano_line   = 3'd0;
+  wire pano_in_d = (active_address >= 32'h0801_8d60) && (active_address <= 32'h0801_8ddf);
+  wire pano_in_e = (active_address >= 32'h0801_8e20) && (active_address <= 32'h0801_8e9f);
+  wire pano_stub_hit = pano_sig_ok && active_rnw && active_req64 &&
+                       (active_size == 3'd4) && (pano_in_d || pano_in_e);
+
+  function automatic logic [63:0] pano_stub_qword(input logic [4:0] idx);
+    case (idx)
+      5'd0: pano_stub_qword = 64'h00063040_24c6fec0;
+      5'd1: pano_stub_qword = 64'h00004012_240a0014;
+      5'd2: pano_stub_qword = 64'h00681821_00084040;
+      5'd3: pano_stub_qword = 64'h8d040224_3c08b000;
+      5'd4: pano_stub_qword = 64'h00002025_bc1d0000;
+      5'd5: pano_stub_qword = 64'h00000000_00000000;
+      5'd6: pano_stub_qword = 64'h00000000_00000000;
+      5'd7: pano_stub_qword = 64'had030200_240b0050;
+      5'd8: pano_stub_qword = 64'had0b0228_ad030208;
+      5'd9: pano_stub_qword = 64'had060210_ad00022c;
+      5'd10: pano_stub_qword = 64'had070214_ad020218;
+      5'd11: pano_stub_qword = 64'had00023c_0a006372;
+      5'd12: pano_stub_qword = 64'h00000000_00000000;
+      5'd13: pano_stub_qword = 64'h8faa0004_8fbf0000;
+      5'd14: pano_stub_qword = 64'h8fac000c_8fab0008;
+      5'd15: pano_stub_qword = 64'h27bd0010_03e00008;
+      5'd16: pano_stub_qword = 64'h00052840_00a09025;
+      5'd17: pano_stub_qword = 64'h000c6040_000b5840;
+      5'd18: pano_stub_qword = 64'h1140001b_00832021;
+      5'd19: pano_stub_qword = 64'h3c08b000_00a32821;
+      5'd20: pano_stub_qword = 64'hbc1d0000_8d060224;
+      5'd21: pano_stub_qword = 64'h3c0e8000_00003025;
+      5'd22: pano_stub_qword = 64'h00000000_35ce4000;
+      5'd23: pano_stub_qword = 64'had040200_00000000;
+      5'd24: pano_stub_qword = 64'had090228_ad050208;
+      5'd25: pano_stub_qword = 64'had0b0210_ad0a022c;
+      5'd26: pano_stub_qword = 64'had070214_ad020218;
+      5'd27: pano_stub_qword = 64'had0c023c_0a0063a3;
+      5'd28: pano_stub_qword = 64'h00000000_00000000;
+      5'd29: pano_stub_qword = 64'h8fbf0000_00000000;
+      5'd30: pano_stub_qword = 64'h8fab0008_8faa0004;
+      5'd31: pano_stub_qword = 64'h03e00008_8fac000c;
+      default: pano_stub_qword = 64'd0;
+    endcase
+  endfunction
+
+  // 0x1000_0200..023F the registers, 0x1000_0240..027F (V250) the triangle
+  // queue. A queue write waits while the queue is full; a register write
+  // while triangles are queued or drawn, which the engine would not take.
+  // V250: KI1's floor span routines (0x8801C740, 0x8801C820) handed to
+  // ki_bg_accel's triangle queue. The first line of each is served with two
+  // instructions that jump to the stub (tools/gen_floor_stub.py) at
+  // 0x8FFF_F000 with the direction in t5; the stub's own lines are served
+  // there always (nothing else lives at 0x0FFF_F000). Each entry line arms
+  // when it arrives from SDRAM with the game's `slti at,a3,240` second, and
+  // both disarm on any CPU store into 0x0801_C740..0x0801_C8FF.
+  logic       floor_ok0 = 1'b0, floor_ok1 = 1'b0;
+  logic [1:0] stub_floor = 2'd0;     // BG_STUB_RETURN serves 1: an entry line, 2: the stub
+  logic       floor_dir  = 1'b0;
+  logic [2:0] floor_line = 3'd0;
+  wire floor_fill = active_rnw && active_req64 && (active_size == 3'd4);
+  wire floor_e0   = floor_ok0 && (active_address[31:5] == 27'h040_0e3a);   // 0x0801_C740
+  wire floor_e1   = floor_ok1 && (active_address[31:5] == 27'h040_0e41);   // 0x0801_C820
+  wire floor_st   = (active_address[31:8] == 24'h0F_FFF0);
+  wire floor_hit  = floor_fill && (floor_e0 || floor_e1 || floor_st);
+// tools/gen_floor_stub.py: 48 instructions, 6 lines at 0x8ffff000
+  function automatic logic [63:0] floor_entry_qword(input logic dir, input logic [1:0] beat);
+    case ({dir, beat})
+      3'd0: floor_entry_qword = 64'h340d0000_0bfffc00;
+      3'd1: floor_entry_qword = 64'hafbf0000_14200002;
+      3'd2: floor_entry_qword = 64'h24e70001_240700ef;
+      3'd3: floor_entry_qword = 64'h1020002c_00a7082a;
+      3'd4: floor_entry_qword = 64'h340d0001_0bfffc00;
+      3'd5: floor_entry_qword = 64'hafbf0000_14200002;
+      3'd6: floor_entry_qword = 64'h24e70001_240700ef;
+      3'd7: floor_entry_qword = 64'h1020002c_00a7082a;
+      default: floor_entry_qword = 64'd0;
+    endcase
+  endfunction
+  function automatic logic [63:0] floor_stub_qword(input logic [4:0] idx);
+    case (idx)
+      5'd0: floor_stub_qword = 64'h14200002_28e100f0;
+      5'd1: floor_stub_qword = 64'h240700ef_00000000;
+      5'd2: floor_stub_qword = 64'h00e57023_24e70001;
+      5'd3: floor_stub_qword = 64'h00000000_19c00027;
+      5'd4: floor_stub_qword = 64'hbf99ffe0_bf99ffc0;
+      5'd5: floor_stub_qword = 64'hbf990020_bf990000;
+      5'd6: floor_stub_qword = 64'hbf990060_bf990040;
+      5'd7: floor_stub_qword = 64'hbf9900a0_bf990080;
+      5'd8: floor_stub_qword = 64'h3c14b000_bc1d0000;
+      5'd9: floor_stub_qword = 64'hae840240_010e0018;
+      5'd10: floor_stub_qword = 64'hae880248_ae860244;
+      5'd11: floor_stub_qword = 64'hae910250_ae89024c;
+      5'd12: floor_stub_qword = 64'hae930258_ae920254;
+      5'd13: floor_stub_qword = 64'hae830260_ae9c025c;
+      5'd14: floor_stub_qword = 64'hae8e0268_ae850264;
+      5'd15: floor_stub_qword = 64'h0000a812_ae8d027c;
+      5'd16: floor_stub_qword = 64'h00952021_000eb240;
+      5'd17: floor_stub_qword = 64'h00761821_012e0018;
+      5'd18: floor_stub_qword = 64'h00761821_000eb1c0;
+      5'd19: floor_stub_qword = 64'h00e02825_0000a812;
+      5'd20: floor_stub_qword = 64'h022e0018_00d53021;
+      5'd21: floor_stub_qword = 64'h00000000_00000000;
+      5'd22: floor_stub_qword = 64'h02759821_0000a812;
+      5'd23: floor_stub_qword = 64'h00000000_03e00008;
+      default: floor_stub_qword = 64'd0;
+    endcase
+  endfunction
+
+  wire bg_mmio_selected = (active_address[31:7] == 25'h020_0004);
   wire bg_mmio_wait_stall = bg_mmio_selected && active_rnw &&
-                            (active_address[5:2] == 4'h9) && bg_busy;
-  assign cpu_starved = cpu_turn && cpu_wait[2] && !bg_mmio_wait_stall;
+                            (active_address[6:2] == 5'h09) && bg_busy;
+  wire bg_mmio_wr_stall = bg_mmio_selected && !active_rnw &&
+                          (bg_mmio_tri ? bg_tri_full : bg_tri_active);
+  assign cpu_starved = cpu_turn && cpu_wait[2] && !bg_mmio_wait_stall && !bg_mmio_wr_stall;
   wire bg_stub_hit = ki1_bg_sig_ok && active_rnw && active_req64 &&
                      (active_size == 3'd4) &&
                      (active_address >= 32'h0803_0ba0) &&
@@ -1172,19 +1326,28 @@ module ki_memory_bridge #(
       perf_bg_arm[1] <= 1'b1;
     end
     perf_bg_arm[0] <= ki1_bg_sig_ok;
-    if (sdram_data_valid && (state == SDRAM_READ_WAIT) &&
-        (operation_address == 32'h0803_0b80) && (read_words_remaining == 5'd2)) begin
-      perf_bg_arm[63:32] <= sdram_read_data;
-      if (perf_bg_arm[31:24] != 8'hff)
-        perf_bg_arm[31:24] <= perf_bg_arm[31:24] + 8'd1;
+    perf_bg_arm[2] <= pano_sig_ok;
+    perf_bg_arm[3] <= floor_ok0 && floor_ok1;
+    if (sdram_data_valid && (state == SDRAM_READ_WAIT) && (read_words_remaining == 5'd14) &&
+        (sdram_read_data == 32'h28e1_00f0)) begin
+      if (operation_address == 32'h0801_c740) floor_ok0 <= 1'b1;
+      if (operation_address == 32'h0801_c820) floor_ok1 <= 1'b1;
+    end
+    if (cpu_request && !cpu_rnw &&
+        (cpu_address >= 32'h0801_c740) && (cpu_address <= 32'h0801_c8ff)) begin
+      floor_ok0 <= 1'b0;
+      floor_ok1 <= 1'b0;
     end
     if (sdram_data_valid && (state == SDRAM_READ_WAIT) &&
-        (operation_address == 32'h0803_0ba0) && (read_words_remaining == 5'd16) &&
-        (perf_bg_arm[23:16] != 8'hff))
-      perf_bg_arm[23:16] <= perf_bg_arm[23:16] + 8'd1;
-    if ((state == BG_STUB_RETURN) && (bg_stub_line == 2'd0) &&
-        (bg_stub_beat == 2'd0) && (perf_bg_arm[15:8] != 8'hff))
-      perf_bg_arm[15:8] <= perf_bg_arm[15:8] + 8'd1;
+        (operation_address == 32'h0801_8d60) && (read_words_remaining == 5'd4) &&
+        (sdram_read_data == 32'h0140_2025))
+      pano_sig_ok <= 1'b1;
+    if (cpu_request && !cpu_rnw &&
+        (((cpu_address >= 32'h0801_8d60) && (cpu_address <= 32'h0801_8ddf)) ||
+         ((cpu_address >= 32'h0801_8e20) && (cpu_address <= 32'h0801_8e9f))))
+      pano_sig_ok <= 1'b0;
+    // V249: the fill and stub counters ([63:8]) were removed for room; they
+    // found why the stub did not arm (V246), and are now constant 0.
     // V246: the stub stands in for code that is in RAM; once the game writes
     // anything over the lines it replaces (an overlay load: KI1 may keep other
     // code there in some stages), the arming no longer holds. Disarm, and let
@@ -1325,6 +1488,11 @@ module ki_memory_bridge #(
       vid_beat <= 1'b0;
       vid_read_buffer <= 32'd0;
       ki1_bg_sig_ok <= 1'b0;
+      pano_sig_ok <= 1'b0;
+      stub_pano <= 1'b0;
+      floor_ok0 <= 1'b0;
+      floor_ok1 <= 1'b0;
+      stub_floor <= 2'd0;
       perf_bg_arm <= 64'd0;
       bg_stub_line <= 2'd0;
       bg_stub_beat <= 2'd0;
@@ -1453,14 +1621,34 @@ module ki_memory_bridge #(
 
             if (bg_mmio_selected) begin
               if (!active_rnw) begin
-                bg_mmio_wr  <= 1'b1;
-                cpu_done    <= 1'b1;
-                cpu_pending <= 1'b0;
+                if (!bg_mmio_wr_stall) begin
+                  bg_mmio_wr  <= 1'b1;
+                  cpu_done    <= 1'b1;
+                  cpu_pending <= 1'b0;
+                end
               end else if (!bg_mmio_wait_stall) begin
                 cpu_data_read <= {bg_mmio_rdata, bg_mmio_rdata};
                 cpu_done      <= 1'b1;
                 cpu_pending   <= 1'b0;
               end
+            end else if (floor_hit) begin
+              // Same grant as the background stub's, below.
+              stub_floor   <= floor_st ? 2'd2 : 2'd1;
+              floor_dir    <= floor_e1;
+              floor_line   <= active_address[7:5];
+              bg_stub_beat <= 2'd0;
+              stub_pano    <= 1'b0;
+              cpu_grant    <= 1'b1;
+              state        <= BG_STUB_RETURN;
+            end else if (pano_stub_hit) begin
+              // Same grant as the background stub's, below.
+              pano_line    <= pano_in_d ? (active_address[7:5] - 3'd3)
+                                        : (active_address[7:5] + 3'd3);
+              bg_stub_beat <= 2'd0;
+              stub_pano    <= 1'b1;
+              stub_floor   <= 2'd0;
+              cpu_grant    <= 1'b1;
+              state        <= BG_STUB_RETURN;
             end else if (bg_stub_hit) begin
               // This is a cache-line fill with code in it, so it owes the
               // instruction cache the same grant every other fill gives it:
@@ -1472,6 +1660,8 @@ module ki_memory_bridge #(
               automatic logic [8:0] stub_off = active_address[8:0] - 9'h1a0;
               bg_stub_line <= stub_off[6:5];
               bg_stub_beat <= 2'd0;
+              stub_pano    <= 1'b0;
+              stub_floor   <= 2'd0;
               cpu_grant    <= 1'b1;
               state        <= BG_STUB_RETURN;
             end else if (io_selected) begin
@@ -1971,10 +2161,14 @@ module ki_memory_bridge #(
         end
 
         BG_STUB_RETURN: begin
-          cpu_cache_data_q       <= bg_stub_qword({bg_stub_line, bg_stub_beat});
+          automatic logic [63:0] q = (stub_floor == 2'd2) ? floor_stub_qword({floor_line, bg_stub_beat}) :
+                                     (stub_floor == 2'd1) ? floor_entry_qword(floor_dir, bg_stub_beat) :
+                                     stub_pano ? pano_stub_qword({pano_line, bg_stub_beat})
+                                               : bg_stub_qword({bg_stub_line, bg_stub_beat});
+          cpu_cache_data_q       <= q;
           cpu_cache_data_ready_q <= 1'b1;
           if (bg_stub_beat == 2'd3) begin
-            cpu_data_read <= bg_stub_qword({bg_stub_line, 2'd3});
+            cpu_data_read <= q;
             cpu_done      <= 1'b1;
             cpu_pending   <= 1'b0;
             state         <= IDLE;

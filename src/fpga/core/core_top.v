@@ -336,7 +336,7 @@ always @(*) begin
     32'h4000xxxx: begin
         bridge_rd_data <= disk_bridge_rd_data;
     end
-    32'h5000xxxx: begin
+    32'h500xxxxx: begin   // V247: log + PC samples (128 KiB)
         bridge_rd_data <= perf_log_rd_data;
     end
     32'hF8xxxxxx: begin
@@ -427,7 +427,7 @@ end
     // reloads it at boot) cannot leave it 0. Port a is otherwise unused.
     reg     [9:0]   datatable_addr = 10'd7;
     reg             datatable_wren = 1'b0;
-    reg     [31:0]  datatable_data = 32'h0000_0800;
+    reg     [31:0]  datatable_data = 32'h0002_0000;   // V247: log + PC samples
     reg     [15:0]  datatable_timer = 16'd0;
     always @(posedge clk_74a) begin
         datatable_timer <= datatable_timer + 16'd1;

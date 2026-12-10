@@ -20,6 +20,7 @@ here=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$here"
 OUT=build/sim/obj_bg_stub
 mkdir -p "$OUT"
+python3 tests/sim/gen_floor_ref.py tests/sim/data/floor_calls.txt "$OUT"
 "$VERILATOR" --binary --timing -Wno-fatal --top-module tb_bg_stub \
     -DKI_FB_OFFCHIP -Mdir "$OUT" -o tb_bg_stub \
     upstream/Arcade-KillerInstinct_MiSTer/rtl/ki_board_pkg.sv \

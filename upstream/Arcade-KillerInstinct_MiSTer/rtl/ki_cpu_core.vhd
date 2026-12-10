@@ -26,6 +26,9 @@ entity ki_cpu_core is
       -- Partial framebuffer stores skip their fill too; see cpu.vhd's
       -- DCACHE_FB_PARTIAL.
       DCACHE_FB_PARTIAL : integer := 1;
+      -- cache 0x1D sweeps the framebuffer lines out of the data cache; see
+      -- cpu_datacache.vhd's FB_SWEEP.
+      DCACHE_FB_SWEEP : integer := 0;
       -- A write-back followed by an ALLOC does not wait for the line to
       -- cross; see cpu.vhd's DCACHE_WB_EARLY.
       DCACHE_WB_EARLY : integer := 1;
@@ -126,6 +129,9 @@ entity ki_cpu_core is
       -- Which coarse bucket the fine map currently covers. The page has to
       -- say so, or F0..F7 are eight numbers with no address attached.
       debug_prof_fine : out std_logic_vector(2 downto 0);
+      -- V247: the PC of the last instruction retired, for the Pocket's
+      -- sampling profiler (ki_perf_log). clk93 domain.
+      prof_pc_out     : out std_logic_vector(31 downto 0);
       debug_gpr_s1       : out std_logic_vector(31 downto 0);
       debug_irq_count : out std_logic_vector(31 downto 0);
       debug_t2_reload_count : out std_logic_vector(31 downto 0);
@@ -329,6 +335,7 @@ begin
          LITTLE_ENDIAN        => true,
          DCACHE_SKIP_FILL     => (DCACHE_SKIP_FILL /= 0),
          DCACHE_FB_PARTIAL    => (DCACHE_FB_PARTIAL /= 0),
+         DCACHE_FB_SWEEP      => (DCACHE_FB_SWEEP /= 0),
          DCACHE_WB_EARLY      => (DCACHE_WB_EARLY /= 0),
          LOAD_INTERLOCK       => (LOAD_INTERLOCK /= 0),
          DCACHE_STORE_BUFFER  => (DCACHE_STORE_BUFFER /= 0),
@@ -544,6 +551,7 @@ begin
 
    begin
       prof_pc_u <= unsigned(prof_pc_i);
+      prof_pc_out <= prof_pc_i;
       -- Bucket 8 is "outside the window", deliberately NOT bucket 0: a
       -- counter that folds the unknown into a real bin reads as game code.
       prof_idx  <= to_integer(prof_pc_u(17 downto 15))
@@ -761,5 +769,6 @@ begin
       debug_perf_worst <= (others => '0');
       debug_perf_prof  <= (others => '0');
       debug_prof_fine  <= (others => '0');
+      prof_pc_out      <= (others => '0');
    end generate gperf_off;
 end architecture;

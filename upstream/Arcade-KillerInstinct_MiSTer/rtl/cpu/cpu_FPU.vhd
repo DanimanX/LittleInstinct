@@ -4,6 +4,13 @@ use IEEE.numeric_std.all;
 use STD.textio.all;
 
 entity cpu_FPU is
+   generic
+   (
+      -- Pocket: every operation in single precision. Double-precision
+      -- formats read and write as single, so synthesis drops the upper
+      -- mantissa and exponent bits. KI only uses single precision.
+      SINGLE_ONLY       : boolean := false
+   );
    port 
    (
       clk93             : in  std_logic;
@@ -147,7 +154,8 @@ architecture arch of cpu_FPU is
    signal flag_divbyzero   : std_logic := '0';
    
    signal signOut          : std_logic := '0';
-   signal bit64Out         : std_logic := '0';
+   signal bit64Out_r       : std_logic := '0';
+   signal bit64Out         : std_logic;
    signal roundmode_save   : unsigned(1 downto 0) := (others => '0');
    
    -- common stage 0
@@ -286,7 +294,8 @@ begin
    FPU_CF <= csr_compare;
    
 
-   bit64   <= command_code(21);
+   bit64   <= '0' when SINGLE_ONLY else command_code(21);
+   bit64Out <= '0' when SINGLE_ONLY else bit64Out_r;
    OPgroup <= command_code(25 downto 21);
    OP      <= command_code( 5 downto  0);
    
@@ -635,7 +644,7 @@ begin
             
                FPUWriteTarget <= command_code(10 downto 6);
                FPUWriteMask   <= "11";
-               bit64Out       <= bit64;
+               bit64Out_r       <= bit64;
                roundmode_save <= csr_roundmode;
             
                if (OPgroup = 16 or OPgroup = 17) then
@@ -669,55 +678,55 @@ begin
                      
                      when OP_ROUND_L  =>
                         toInt_start    <= '1';
-                        bit64Out       <= '1'; 
+                        bit64Out_r       <= '1'; 
                         roundmode_save <= "00";                    
                         
                      when OP_TRUNC_L  =>
                         toInt_start    <= '1';
-                        bit64Out       <= '1';   
+                        bit64Out_r       <= '1';   
                         roundmode_save <= "01"; 
                         
                      when OP_CEIL_L   =>
                         toInt_start    <= '1';
-                        bit64Out       <= '1';
+                        bit64Out_r       <= '1';
                         roundmode_save <= "10"; 
                         
                      when OP_FLOOR_L  =>
                         toInt_start    <= '1';
-                        bit64Out       <= '1'; 
+                        bit64Out_r       <= '1'; 
                         roundmode_save <= "11";                        
                      
                      when OP_ROUND_W  => 
                         toInt_start    <= '1';
-                        bit64Out       <= '0';
+                        bit64Out_r       <= '0';
                         roundmode_save <= "00";  
                         
                      when OP_TRUNC_W  =>
                         toInt_start    <= '1';
-                        bit64Out       <= '0';
+                        bit64Out_r       <= '0';
                         roundmode_save <= "01";  
                         
                      when OP_CEIL_W   =>
                         toInt_start    <= '1';
-                        bit64Out       <= '0';
+                        bit64Out_r       <= '0';
                         roundmode_save <= "10";  
                         
                      when OP_FLOOR_W  =>
                         toInt_start    <= '1';
-                        bit64Out       <= '0';   
+                        bit64Out_r       <= '0';   
                         roundmode_save <= "11";                          
                      
                      when OP_CVT_S    => 
                         if (bit64 = '1') then
                            CDS_start <= '1';
-                           bit64Out  <= '0';
+                           bit64Out_r  <= '0';
                         else
                            csr_cause_unimplemented <= '1';
                         end if;
                      
                      when OP_CVT_D    =>
                         FPUWriteEnable <= '1';
-                        bit64Out       <= '1'; 
+                        bit64Out_r       <= '1'; 
                         if (bit64 = '0') then
                            if (infA = '1') then
                               FPUWriteData <= signA & 11x"7FF" & mantA;
@@ -733,11 +742,11 @@ begin
                      
                      when OP_CVT_W    => 
                         toInt_start <= '1';
-                        bit64Out    <= '0';
+                        bit64Out_r    <= '0';
                      
                      when OP_CVT_L    =>
                         toInt_start <= '1';
-                        bit64Out    <= '1';                     
+                        bit64Out_r    <= '1';                     
                         
                      when OP_C_F | OP_C_UN | OP_C_EQ | OP_C_UEQ | OP_C_OLT | OP_C_ULT | OP_C_OLE | OP_C_ULE | OP_C_SF | OP_C_NGLE | OP_C_SEQ | OP_C_NGL | OP_C_LT | OP_C_NGE | OP_C_LE | OP_C_NGT =>
                         if (nanA = '1' or nanB = '1') then
@@ -776,11 +785,11 @@ begin
                         
                      when OP_CVT_S =>
                         CIS_start <= '1';
-                        bit64Out  <= '0';
+                        bit64Out_r  <= '0';
                      
                      when OP_CVT_D =>
                         CID_start <= '1';
-                        bit64Out  <= '1';
+                        bit64Out_r  <= '1';
                         
                      when others =>
                         csr_cause_unimplemented <= '1';
