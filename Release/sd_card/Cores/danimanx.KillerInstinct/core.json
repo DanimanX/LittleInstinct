@@ -9,8 +9,8 @@
             "description": "Killer Instinct / Killer Instinct 2 arcade (Midway KI hardware), port of Arcade-KillerInstinct_MiSTer.",
             "author": "danimanx",
             "url": "https://github.com/DanimanX/LittleInstinct",
-            "version": "1.2.4",
-            "date_release": "2026-12-09"
+            "version": "1.2.5",
+            "date_release": "2026-12-10"
         },
         "framework": {
             "target_product": "Analogue Pocket",
