@@ -6,14 +6,14 @@
 
 An openFPGA port of the **Midway Killer Instinct arcade hardware** (R4600 MIPS III, DCS audio, ATA hard disk) for the **Analogue Pocket**, based on [`MiSTer-devel/Arcade-KillerInstinct_MiSTer`](https://github.com/MiSTer-devel/Arcade-KillerInstinct_MiSTer).
 
-> **Status: v1.2.6 — Killer Instinct (v1.5d) runs on the Analogue Pocket at full speed (up to 60 fps) with hardware-accelerated backgrounds, 3D floor/textured polygons, edge anti-aliasing, RLE/fill layers, and additive glow blits.** Timing is closed at all four corners on a single PLL and the Verilator test suite (`tests/sim/run_bg_stub.sh`) passes.
+> **Status: v1.2.7 — Killer Instinct (v1.5d) runs on the Analogue Pocket at full speed (up to 60 fps) with hardware-accelerated backgrounds, 3D floor/textured polygons, edge anti-aliasing, RLE/fill layers, and additive glow blits.** Timing is closed at all four corners on a single PLL and the Verilator test suite (`tests/sim/run_bg_stub.sh`) passes.
 
 ## Supported games
 
 | Game | Set | ROM file | HDD image | Status |
 |---|---|---|---|---|
 | Killer Instinct (1994) | `kinst` (v1.5d) | `kinst.rom` | `kinst.img` | Verified on Pocket |
-| Killer Instinct 2 (1996) | `kinst2` (v1.4) | `kinst2.rom` | `kinst2.img` | Untested in v1.2.6 |
+| Killer Instinct 2 (1996) | `kinst2` (v1.4) | `kinst2.rom` | `kinst2.img` | Untested in v1.2.7 |
 
 ## How it fits on the Pocket
 
@@ -37,7 +37,7 @@ See [`docs/POCKET_PORT.md`](docs/POCKET_PORT.md), [`docs/PERFORMANCE.md`](docs/P
 
 ## Installing
 
-1. Download `LittleInstinct_Pocket_v1.2.6.zip` from [Releases](https://github.com/DanimanX/LittleInstinct/releases) and extract it to the root of your Analogue Pocket SD card.
+1. Download `LittleInstinct_Pocket_v1.2.7.zip` from [Releases](https://github.com/DanimanX/LittleInstinct/releases) and extract it to the root of your Analogue Pocket SD card.
 2. Copy your game files (`kinst.rom` and `kinst.img`) into `Assets/killerinstinct/common/`.
 
 ## Preparing ROMs & HDD image
