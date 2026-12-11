@@ -1169,9 +1169,10 @@ begin
       
    end process;
    
-   -- DIV
+   -- DIV (radix-4 2 bits/cycle when SINGLE_ONLY, halving div.s latency 27 -> 14 cycles)
    process (clk93)
-      variable dividend_next : unsigned(55 downto 0);
+      variable dividend_next  : unsigned(55 downto 0);
+      variable dividend_step2 : unsigned(55 downto 0);
    begin
       if (rising_edge(clk93)) then
       
@@ -1191,15 +1192,29 @@ begin
             end if;
          elsif (DIV_complete = '0') then
             dividend_next := dividend;
-            if (dividend >= divisor) then
+            if (dividend_next >= divisor) then
                quotient(divstep) <= '1';
                dividend_next     := dividend_next - divisor;
             end if;
-            divremain <= dividend_next;
-            dividend <= dividend_next(dividend_next'left-1 downto 0) & '0';
-            divstep  <= divstep - 1;
-            if (divstep = 0) then
-               DIV_complete <= '1';
+            if (SINGLE_ONLY and divstep > 0) then
+               dividend_step2 := dividend_next(dividend_next'left-1 downto 0) & '0';
+               if (dividend_step2 >= divisor) then
+                  quotient(divstep - 1) <= '1';
+                  dividend_step2        := dividend_step2 - divisor;
+               end if;
+               divremain <= dividend_step2;
+               dividend  <= dividend_step2(dividend_step2'left-1 downto 0) & '0';
+               divstep   <= divstep - 2;
+               if (divstep = 1) then
+                  DIV_complete <= '1';
+               end if;
+            else
+               divremain <= dividend_next;
+               dividend <= dividend_next(dividend_next'left-1 downto 0) & '0';
+               divstep  <= divstep - 1;
+               if (divstep = 0) then
+                  DIV_complete <= '1';
+               end if;
             end if;
          end if;
          

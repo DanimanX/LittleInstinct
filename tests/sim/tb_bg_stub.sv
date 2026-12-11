@@ -744,6 +744,437 @@ module tb_bg_stub;
       check("floor: the framebuffer is the routines' to the pixel", bad == 0);
     end
 
+    // ---- Mode 6/7: Textured 64x64 Polygon (0x8801B9AC L->R & 0x8801BAEC R->L)
+    for (int dir = 0; dir < 2; dir++) begin
+      logic [15:0] ref_fb [0:12*320-1];
+      int bad, timeout;
+      // 64x64 texture at 0x8812_0000 with row shift fp = 8 (256 bytes/row!)
+      logic [31:0] tex_va = 32'h8812_0000;
+      int fp = 8;
+      for (int tr = 0; tr < 64; tr++)
+        for (int tc = 0; tc < 64; tc++) begin
+          automatic int ti = ki_board_pkg::ki_storage_address(32'h0812_0000 + (tr << fp) + tc * 2) >> 1;
+          mem[ti] = 16'((tr * 513 + tc * 17 + 16'h0421) & 16'h7fff);
+        end
+      for (int r = 0; r < 12; r++)
+        for (int c = 0; c < 320; c++) begin
+          automatic int fi = (32'h33000 + r * 640 + c * 2) >> 1;
+          mem[fi] = 16'h1111;
+          ref_fb[r * 320 + c] = 16'h1111;
+        end
+      begin
+        automatic logic signed [31:0] xl   = dir ? 32'h0142_6000 : 32'hfffe_6000; // tests R>319 (dir=1) and L<0 (dir=0) + frac!
+        automatic logic signed [31:0] xr   = dir ? 32'h0128_2000 : 32'h001c_2000;
+        automatic logic signed [31:0] dxl  = dir ? -32'h0001_4000 : 32'h0001_4000;
+        automatic logic signed [31:0] dxr  = dir ? -32'h0000_8000 : 32'h0000_8000;
+        automatic logic signed [31:0] u0   = 32'h0050_0000;
+        automatic logic signed [31:0] v0   = 32'h0030_0000;
+        automatic logic signed [31:0] du   = dir ? -32'h0018_3456 : 32'h0018_3456;
+        automatic logic signed [31:0] dv   = dir ?  32'h000c_1234 : -32'h000c_1234;
+        automatic logic signed [31:0] dur  = 32'h0007_0000;
+        automatic logic signed [31:0] dvr  = 32'h0011_0000;
+        // Exact MIPS reference model
+        automatic logic signed [31:0] cxl = xl, cxr = xr, cu = u0, cv = v0;
+        for (int r = 0; r < 12; r++) begin
+          automatic int L = cxl >>> 16;
+          automatic int R = cxr >>> 16;
+          automatic logic signed [63:0] frac = {48'd0, cxl[15:0]};
+          automatic logic signed [31:0] su = cu, sv = cv;
+          if (!dir) begin
+            if (L <= 319 && R >= 0) begin
+              automatic int lo = (L < 0) ? 0 : L;
+              automatic int hi = (R > 319) ? 319 : R;
+              if (L < 0) begin
+                su = su + (-L) * du;
+                sv = sv + (-L) * dv;
+              end
+              su = su - 32'((frac * du) >>> 16);
+              sv = sv - 32'((frac * dv) >>> 16);
+              for (int x = lo; x <= hi; x++) begin
+                automatic int uu = (su >>> 20) & 63;
+                automatic int vv = (sv >>> 20) & 63;
+                automatic int ti = ki_board_pkg::ki_storage_address(32'h0812_0000 + (vv << fp) + uu * 2) >> 1;
+                ref_fb[r * 320 + x] = mem[ti];
+                su = su + du;
+                sv = sv + dv;
+              end
+            end
+          end else begin
+            if (R <= 319 && L >= 0) begin
+              automatic int lo = (R < 0) ? 0 : R;
+              automatic int hi = (L > 319) ? 319 : L;
+              if (L > 319) begin
+                su = su + (L - 319) * du;
+                sv = sv + (L - 319) * dv;
+              end
+              su = su + 32'((frac * du) >>> 16);
+              sv = sv + 32'((frac * dv) >>> 16);
+              for (int x = hi; x >= lo; x--) begin
+                automatic int uu = (su >>> 20) & 63;
+                automatic int vv = (sv >>> 20) & 63;
+                automatic int ti = ki_board_pkg::ki_storage_address(32'h0812_0000 + (vv << fp) + uu * 2) >> 1;
+                ref_fb[r * 320 + x] = mem[ti];
+                su = su + du;
+                sv = sv + dv;
+              end
+            end
+          end
+          cxl = cxl + dxl; cxr = cxr + dxr; cu = cu + dur; cv = cv + dvr;
+        end
+        cpu_write32(32'h1000_0240, xl,            "tex: xl");
+        cpu_write32(32'h1000_0244, xr,            "tex: xr");
+        cpu_write32(32'h1000_0248, dxl,           "tex: dxl");
+        cpu_write32(32'h1000_024c, dxr,           "tex: dxr");
+        cpu_write32(32'h1000_0250, dur,           "tex: dur");
+        cpu_write32(32'h1000_0254, du,            "tex: du");
+        cpu_write32(32'h1000_0258, u0,            "tex: u0");
+        cpu_write32(32'h1000_025c, tex_va,        "tex: gp");
+        cpu_write32(32'h1000_0260, 32'h8003_3000, "tex: row0 VA");
+        cpu_write32(32'h1000_0264, 32'd0,         "tex: y0");
+        cpu_write32(32'h1000_0268, 32'd12,        "tex: rows");
+        cpu_write32(32'h1000_026c, dvr,           "tex: dvr");
+        cpu_write32(32'h1000_0270, dv,            "tex: dv");
+        cpu_write32(32'h1000_0274, v0,            "tex: v0");
+        cpu_write32(32'h1000_0278, fp,            "tex: fp");
+        cpu_write32(32'h1000_027c, dir ? 32'd7 : 32'd6, "tex: enqueue");
+      end
+      repeat (2) @(negedge clk);
+      timeout = 0;
+      while ((dut.bg_tri_active || dut.bg_busy) && (timeout < 400_000)) begin
+        @(negedge clk);
+        timeout++;
+      end
+      check(dir ? "tex R->L: completes" : "tex L->R: completes", !dut.bg_tri_active && !dut.bg_busy);
+      bad = 0;
+      for (int r = 0; r < 12; r++)
+        for (int c = 0; c < 320; c++) begin
+          automatic logic [15:0] got = mem[(32'h33000 + r * 640 + c * 2) >> 1];
+          if (got !== ref_fb[r * 320 + c]) begin
+            if (bad < 8)
+              $display("      tex dir=%0d (%0d,%0d): got %04h want %04h", dir, r, c, got, ref_fb[r*320+c]);
+            bad++;
+          end
+        end
+      $display("---- tex dir=%0d: %0d cycles, %0d pixels differ", dir, timeout, bad);
+      check(dir ? "tex R->L: pixel-exact" : "tex L->R: pixel-exact", bad == 0);
+    end
+
+    // ---- Mode 3: Orchid TV 39x58 downsample (0x88016140) -------------------
+    begin
+      logic [15:0] ref_tv [0:39*58-1];
+      int bad, timeout;
+      // src = 0x8003_001E (odd 16-bit word address! fb + 30 bytes), dst = 0x8813_0002 (odd word addr!)
+      for (int r = 0; r < 39; r++) begin
+        for (int c = 0; c < 300; c++) begin
+          automatic int si = ki_board_pkg::ki_storage_address(32'h0003_001e + r * 3840 + c * 2) >> 1;
+          mem[si] = 16'((r * 97 + c * 53 + 16'h1234) & 16'h7fff);
+        end
+        for (int x = 0; x < 58; x++) begin
+          automatic int si0 = ki_board_pkg::ki_storage_address(32'h0003_001e + r * 3840 + x * 10) >> 1;
+          automatic logic [15:0] p0 = mem[si0];
+          automatic logic [15:0] p1 = mem[si0 + 2];
+          ref_tv[r * 58 + x] = ((p0 & 16'h7bde) >> 1) + ((p1 & 16'h7bde) >> 1);
+        end
+      end
+      cpu_write32(32'h1000_025c, 32'h8003_001e, "tv: src VA");
+      cpu_write32(32'h1000_0260, 32'h8813_0002, "tv: dst VA");
+      cpu_write32(32'h1000_027c, 32'd3,         "tv: enqueue cmd=3");
+      repeat (2) @(negedge clk);
+      timeout = 0;
+      while ((dut.bg_tri_active || dut.bg_busy) && (timeout < 400_000)) begin
+        @(negedge clk);
+        timeout++;
+      end
+      check("tv: completes", !dut.bg_tri_active && !dut.bg_busy);
+      bad = 0;
+      for (int r = 0; r < 39; r++)
+        for (int x = 0; x < 58; x++) begin
+          automatic int di = ki_board_pkg::ki_storage_address(32'h0813_0002 + r * 1928 + x * 2) >> 1;
+          if (mem[di] !== ref_tv[r * 58 + x]) begin
+            if (bad < 8)
+              $display("      tv (%0d,%0d): got %04h want %04h", r, x, mem[di], ref_tv[r*58+x]);
+            bad++;
+          end
+        end
+      $display("---- tv: %0d cycles, %0d pixels differ", timeout, bad);
+      check("tv: pixel-exact 39x58 downsample", bad == 0);
+    end
+
+    // ---- Mode 4/5: Polygon Left & Right AA edge blenders -------------------
+    for (int side = 0; side < 2; side++) begin
+      logic [15:0] ref_fb [0:16*320-1];
+      int bad, timeout;
+      logic signed [31:0] x_fp, dx_fp;
+      // Init 16 rows at FB 0x0003_2000 (y = 0..15)
+      for (int r = 0; r < 16; r++)
+        for (int c = 0; c < 320; c++) begin
+          automatic logic [15:0] v = 16'((r * 131 + c * 37 + side * 500 + 16'h0a5a) & 16'h7fff);
+          mem[(32'h32000 + r * 640 + c * 2) >> 1] = v;
+          ref_fb[r * 320 + c] = v;
+        end
+      x_fp  = 32'h000a_2000; // x = 10.125
+      dx_fp = 32'h0000_5000; // +0.3125 per row -> hits all 4 weights 00,01,10,11 and even/odd x!
+      // Reference model (exact MIPS semantics)
+      begin
+        automatic logic signed [31:0] cx = x_fp;
+        for (int r = 0; r < 16; r++) begin
+          automatic int ix = cx >>> 16;
+          automatic logic [1:0] w = cx[15:14];
+          if (r > 0 && ix >= 1 && ix <= 318) begin
+            automatic logic [15:0] pself = ref_fb[r * 320 + ix];
+            automatic logic [15:0] pnb   = side ? ref_fb[r * 320 + ix + 1] : ref_fb[r * 320 + ix - 1];
+            automatic logic [15:0] pa    = side ? pnb : pself;
+            automatic logic [15:0] pb    = side ? pself : pnb;
+            if (side || w != 2'b00) begin
+              case (w)
+                2'b00: ref_fb[r * 320 + ix] = pa;
+                2'b01: ref_fb[r * 320 + ix] = pa - ((pa >> 2) & 16'h1ce7) + ((pb >> 2) & 16'h1ce7);
+                2'b10: ref_fb[r * 320 + ix] = ((pa >> 1) & 16'h3def) + ((pb >> 1) & 16'h3def);
+                2'b11: ref_fb[r * 320 + ix] = pb - ((pb >> 2) & 16'h1ce7) + ((pa >> 2) & 16'h1ce7);
+              endcase
+            end
+          end
+          cx = cx + dx_fp;
+        end
+      end
+      cpu_write32(32'h1000_0240, x_fp,        "aa: x");
+      cpu_write32(32'h1000_0248, dx_fp,       "aa: dx");
+      cpu_write32(32'h1000_0260, 32'h8003_2000, "aa: row0 VA");
+      cpu_write32(32'h1000_0264, 32'd0,       "aa: y0");
+      cpu_write32(32'h1000_0268, 32'd16,      "aa: rows");
+      cpu_write32(32'h1000_027c, side ? 32'd5 : 32'd4, "aa: enqueue");
+      repeat (2) @(negedge clk);
+      timeout = 0;
+      while ((dut.bg_tri_active || dut.bg_busy) && (timeout < 200_000)) begin
+        @(negedge clk);
+        timeout++;
+      end
+      check(side ? "aa right: completes" : "aa left: completes", !dut.bg_tri_active && !dut.bg_busy);
+      bad = 0;
+      for (int r = 0; r < 16; r++)
+        for (int c = 0; c < 320; c++) begin
+          automatic logic [15:0] got = mem[(32'h32000 + r * 640 + c * 2) >> 1];
+          if (got !== ref_fb[r * 320 + c]) begin
+            if (bad < 8)
+              $display("      aa side=%0d (%0d,%0d): got %04h want %04h", side, r, c, got, ref_fb[r*320+c]);
+            bad++;
+          end
+        end
+      $display("---- aa side=%0d: %0d cycles, %0d pixels differ", side, timeout, bad);
+      check(side ? "aa right: pixel-exact" : "aa left: pixel-exact", bad == 0);
+    end
+
+    // ---- Mode 8/9: Shallow Horizontal AA edge blenders (8801D160 / 8801D4E0)
+    for (int dir = 0; dir < 2; dir++) begin
+      logic [15:0] ref_fb [0:2*320-1];
+      int bad, timeout;
+      automatic logic [31:0] dw = 32'h0000_2800; // hits all 4 weights 00, 01, 10, 11!
+      automatic int count = 25;
+      automatic int x0 = dir ? 40 : 11; // odd start for L->R, even start for R->L
+      for (int r = 0; r < 2; r++)
+        for (int c = 0; c < 320; c++) begin
+          automatic logic [15:0] v = 16'((r * 777 + c * 91 + dir * 300 + 16'h0321) & 16'h7fff);
+          mem[(32'h34000 + r * 640 + c * 2) >> 1] = v;
+          ref_fb[r * 320 + c] = v;
+        end
+      begin
+        automatic logic [31:0] wacc = 32'd0;
+        for (int i = 0; i < count; i++) begin
+          automatic int x = dir ? (x0 - i) : (x0 + i);
+          automatic logic [15:0] pb = ref_fb[0 * 320 + x]; // $8 (row 0)
+          automatic logic [15:0] pa = ref_fb[1 * 320 + x]; // $9 (row 1, dst)
+          case (wacc[15:14])
+            2'b00: ;
+            2'b01: ref_fb[1 * 320 + x] = pa - ((pa >> 2) & 16'h1ce7) + ((pb >> 2) & 16'h1ce7);
+            2'b10: ref_fb[1 * 320 + x] = ((pa >> 1) & 16'h3def) + ((pb >> 1) & 16'h3def);
+            2'b11: ref_fb[1 * 320 + x] = pb - ((pb >> 2) & 16'h1ce7) + ((pa >> 2) & 16'h1ce7);
+          endcase
+          wacc = wacc + dw;
+        end
+      end
+      cpu_write32(32'h1000_0248, dw,                           "aah: dw");
+      cpu_write32(32'h1000_025c, 32'h8003_4000 + x0 * 2,       "aah: pb VA");
+      cpu_write32(32'h1000_0260, 32'h8003_4000 + 640 + x0 * 2, "aah: pa VA");
+      cpu_write32(32'h1000_0268, count,                        "aah: count");
+      cpu_write32(32'h1000_027c, dir ? 32'd9 : 32'd8,          "aah: enqueue");
+      repeat (2) @(negedge clk);
+      timeout = 0;
+      while ((dut.bg_tri_active || dut.bg_busy) && (timeout < 200_000)) begin
+        @(negedge clk);
+        timeout++;
+      end
+      check(dir ? "aah R->L: completes" : "aah L->R: completes", !dut.bg_tri_active && !dut.bg_busy);
+      bad = 0;
+      for (int r = 0; r < 2; r++)
+        for (int c = 0; c < 320; c++) begin
+          automatic logic [15:0] got = mem[(32'h34000 + r * 640 + c * 2) >> 1];
+          if (got !== ref_fb[r * 320 + c]) begin
+            if (bad < 8)
+              $display("      aah dir=%0d (%0d,%0d): got %04h want %04h", dir, r, c, got, ref_fb[r*320+c]);
+            bad++;
+          end
+        end
+      $display("---- aah dir=%0d: %0d cycles, %0d pixels differ", dir, timeout, bad);
+      check(dir ? "aah R->L: pixel-exact" : "aah L->R: pixel-exact", bad == 0);
+    end
+
+    // ---- Mode 10: 3-byte/run RLE background decompressor (0x8800C920) ------
+    begin
+      logic [15:0] ref_rle [0:4*320-1];
+      logic [7:0]  rle_bytes [0:511];
+      automatic int nb = 0, bad, timeout;
+      // Build 4 rows (1280 px) of RLE with runs spanning across row boundaries!
+      begin
+        automatic int p = 0;
+        while (p < 4 * 320) begin
+          automatic int len = ((p * 7 + 53) % 190) + 1;
+          automatic logic [15:0] col = 16'((p * 33 + 16'h0a1b) & 16'h7fff);
+          if (p + len > 4 * 320) len = 4 * 320 - p;
+          rle_bytes[nb++] = len - 1;
+          rle_bytes[nb++] = col[15:8];
+          rle_bytes[nb++] = col[7:0];
+          for (int k = 0; k < len; k++) ref_rle[p + k] = col;
+          p += len;
+        end
+      end
+      // Write rle_bytes into main RAM starting at byte 0x0814_0003 (unaligned!)
+      for (int i = 0; i < nb; i++) begin
+        automatic int pa = 32'h0814_0003 + i;
+        automatic int wi = ki_board_pkg::ki_storage_address(pa) >> 1;
+        if (pa[0]) mem[wi][15:8] = rle_bytes[i];
+        else       mem[wi][7:0]  = rle_bytes[i];
+      end
+      cpu_write32(32'h1000_025c, 32'h8814_0003, "rle: src VA");
+      cpu_write32(32'h1000_0260, 32'h8003_5004, "rle: dst VA");
+      cpu_write32(32'h1000_0268, 32'd4,         "rle: rows");
+      cpu_write32(32'h1000_027c, 32'd10,        "rle: enqueue");
+      repeat (2) @(negedge clk);
+      timeout = 0;
+      while ((dut.bg_tri_active || dut.bg_busy) && (timeout < 200_000)) begin
+        @(negedge clk);
+        timeout++;
+      end
+      check("rle: completes", !dut.bg_tri_active && !dut.bg_busy);
+      bad = 0;
+      for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 320; c++) begin
+          automatic logic [15:0] got = mem[(32'h35004 + r * 640 + c * 2) >> 1];
+          if (got !== ref_rle[r * 320 + c]) begin
+            if (bad < 8)
+              $display("      rle (%0d,%0d): got %04h want %04h", r, c, got, ref_rle[r*320+c]);
+            bad++;
+          end
+        end
+      $display("---- rle: %0d cycles, %0d pixels differ", timeout, bad);
+      check("rle: pixel-exact 3-byte/run decompressor", bad == 0);
+    end
+
+    // ---- Mode 11: Solid 32-bit FB fill (0x88018BC0) ------------------------
+    begin
+      automatic int bad = 0, timeout = 0;
+      automatic logic [31:0] fill32 = 32'h5a3c_1f09;
+      cpu_write32(32'h1000_025c, fill32,         "fill: 32-bit pattern");
+      cpu_write32(32'h1000_0260, 32'h8003_6000,  "fill: dst VA");
+      cpu_write32(32'h1000_0268, 32'd4,          "fill: rows");
+      cpu_write32(32'h1000_027c, 32'd11,         "fill: enqueue");
+      repeat (2) @(negedge clk);
+      while ((dut.bg_tri_active || dut.bg_busy) && (timeout < 200_000)) begin
+        @(negedge clk);
+        timeout++;
+      end
+      check("fill: completes", !dut.bg_tri_active && !dut.bg_busy);
+      for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 320; c++) begin
+          automatic logic [15:0] want = c[0] ? fill32[31:16] : fill32[15:0];
+          automatic logic [15:0] got  = mem[(32'h36000 + r * 640 + c * 2) >> 1];
+          if (got !== want) begin
+            if (bad < 8)
+              $display("      fill (%0d,%0d): got %04h want %04h", r, c, got, want);
+            bad++;
+          end
+        end
+      $display("---- fill: %0d cycles, %0d pixels differ", timeout, bad);
+      check("fill: pixel-exact solid 32-bit fill", bad == 0);
+    end
+
+    // ---- Mode 12: Repeat-row copy (0x8800C988) -----------------------------
+    begin
+      automatic int bad = 0, timeout = 0;
+      for (int c = 0; c < 320; c++)
+        mem[(32'h37000 + c * 2) >> 1] = 16'((c * 137 + 16'h1234) & 16'h7fff);
+      cpu_write32(32'h1000_025c, 32'h8003_7000, "cpy: src row VA");
+      cpu_write32(32'h1000_0260, 32'h8003_7280, "cpy: dst VA");
+      cpu_write32(32'h1000_0268, 32'd3,         "cpy: repeat rows");
+      cpu_write32(32'h1000_027c, 32'd12,        "cpy: enqueue");
+      repeat (2) @(negedge clk);
+      while ((dut.bg_tri_active || dut.bg_busy) && (timeout < 200_000)) begin
+        @(negedge clk);
+        timeout++;
+      end
+      check("cpy: completes", !dut.bg_tri_active && !dut.bg_busy);
+      for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 320; c++) begin
+          automatic logic [15:0] want = 16'((c * 137 + 16'h1234) & 16'h7fff);
+          automatic logic [15:0] got  = mem[(32'h37280 + r * 640 + c * 2) >> 1];
+          if (got !== want) begin
+            if (bad < 8)
+              $display("      cpy (%0d,%0d): got %04h want %04h", r, c, got, want);
+            bad++;
+          end
+        end
+      $display("---- cpy: %0d cycles, %0d pixels differ", timeout, bad);
+      check("cpy: pixel-exact repeat-row copy", bad == 0);
+    end
+
+    // ---- Mode 13: Additive RGB555 glow blit (0x88016790) -------------------
+    begin
+      automatic int bad = 0, timeout = 0;
+      automatic int W = 44; // 11 qwords = 44 px (tests 16 + 16 + 12 partial chunk + row boundary!)
+      automatic int H = 4;
+      logic [15:0] ref_add [0:4*44-1];
+      for (int r = 0; r < H; r++)
+        for (int c = 0; c < W; c++) begin
+          automatic logic [15:0] d = 16'((r * 913 + c * 211 + 16'h2108) & 16'h7fff);
+          // Make middle 16-px chunk all zeros to exercise fast-skip!
+          automatic logic [15:0] s = (c >= 16 && c < 32) ? 16'h0000 :
+                                     16'((r * 1331 + c * 389 + 16'h4210) & 16'h7fff);
+          automatic int rr = int'(s[14:10]) + int'(d[14:10]);
+          automatic int gg = int'(s[9:5])   + int'(d[9:5]);
+          automatic int bb = int'(s[4:0])   + int'(d[4:0]);
+          automatic int si = ki_board_pkg::ki_storage_address(32'h0815_03f8 + r * 128 + c * 2) >> 1;
+          automatic int di = (32'h383f0 + r * 640 + c * 2) >> 1;
+          mem[si] = s;
+          mem[di] = d;
+          ref_add[r * W + c] = {1'b0, (rr > 31) ? 5'd31 : rr[4:0],
+                                      (gg > 31) ? 5'd31 : gg[4:0],
+                                      (bb > 31) ? 5'd31 : bb[4:0]};
+        end
+      cpu_write32(32'h1000_0248, 32'd128,       "add: src stride");
+      cpu_write32(32'h1000_024c, 32'd640,       "add: dst stride");
+      cpu_write32(32'h1000_025c, 32'h8815_03f8, "add: src VA");
+      cpu_write32(32'h1000_0260, 32'h8003_83f0, "add: dst VA");
+      cpu_write32(32'h1000_0264, 32'(W),        "add: width words");
+      cpu_write32(32'h1000_0268, 32'(H),        "add: rows");
+      cpu_write32(32'h1000_027c, 32'd13,        "add: enqueue");
+      repeat (2) @(negedge clk);
+      while ((dut.bg_tri_active || dut.bg_busy) && (timeout < 200_000)) begin
+        @(negedge clk);
+        timeout++;
+      end
+      check("add: completes", !dut.bg_tri_active && !dut.bg_busy);
+      for (int r = 0; r < H; r++)
+        for (int c = 0; c < W; c++) begin
+          automatic logic [15:0] got = mem[(32'h383f0 + r * 640 + c * 2) >> 1];
+          if (got !== ref_add[r * W + c]) begin
+            if (bad < 8)
+              $display("      add (%0d,%0d): got %04h want %04h", r, c, got, ref_add[r*W+c]);
+            bad++;
+          end
+        end
+      $display("---- add: %0d cycles, %0d pixels differ", timeout, bad);
+      check("add: pixel-exact RGB555 saturated blit", bad == 0);
+    end
+
     $display("== %0s (%0d failure(s))",
              (errors == 0) ? "ALL PASS" : "FAILURES", errors);
     $finish;

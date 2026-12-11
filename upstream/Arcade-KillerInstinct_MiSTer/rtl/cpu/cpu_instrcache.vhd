@@ -9,7 +9,8 @@ use work.pFunctions.all;
 entity cpu_instrcache is
    generic
    (
-      LITTLE_ENDIAN : boolean := false
+      LITTLE_ENDIAN  : boolean := false;
+      SINGLE_TAG_RAM : boolean := false
    );
    port 
    (
@@ -101,48 +102,75 @@ begin
 
    fill_grant <= ram_grant and ram_active;
 
-   -- use two tag rams, so different fetch paths can be calculated in parallel to improve timing
+   -- use two tag rams, so different fetch paths can be calculated in parallel to improve timing.
+   -- At 50 MHz on the Pocket (SINGLE_TAG_RAM => true), one tag RAM suffices and saves ~260 ALMs.
 
-   read_hit <= read_hit2 when (read_select = '1') else read_hit1;
+   g_dual_tag : if not SINGLE_TAG_RAM generate
+      read_hit <= read_hit2 when (read_select = '1') else read_hit1;
 
-   ------------------ tags
-   itagram1 : entity mem.RamMLAB
-   generic map
-   (
-      width      => 19, -- 18 bits(31..14) of address + 1 bit valid
-      widthad    => 9
-   )
-   port map
-   (
-      inclock    => clk93,
-      wren       => tag_wren_a,
-      data       => tag_data_a,
-      wraddress  => tag_address_a,
-      rdaddress  => tag_address_b1,
-      q          => tag_q_b1
-   );
-   
-   tag_address_b1 <= std_logic_vector(read_index1(13 downto 5));
-   read_hit1      <= '1' when (unsigned(tag_q_b1(17 downto 0)) = read_addrCompare1(31 downto 14) and tag_q_b1(18) = '1') else '0';
-   
-   itagram2 : entity mem.RamMLAB
-   generic map
-   (
-      width      => 19, -- 18 bits(31..14) of address + 1 bit valid
-      widthad    => 9
-   )
-   port map
-   (
-      inclock    => clk93,
-      wren       => tag_wren_a,
-      data       => tag_data_a,
-      wraddress  => tag_address_a,
-      rdaddress  => tag_address_b2,
-      q          => tag_q_b2
-   );
-   
-   tag_address_b2 <= std_logic_vector(read_index2(13 downto 5));
-   read_hit2      <= '1' when (unsigned(tag_q_b2(17 downto 0)) = read_addrCompare2(31 downto 14) and tag_q_b2(18) = '1') else '0';
+      ------------------ tags
+      itagram1 : entity mem.RamMLAB
+      generic map
+      (
+         width      => 19, -- 18 bits(31..14) of address + 1 bit valid
+         widthad    => 9
+      )
+      port map
+      (
+         inclock    => clk93,
+         wren       => tag_wren_a,
+         data       => tag_data_a,
+         wraddress  => tag_address_a,
+         rdaddress  => tag_address_b1,
+         q          => tag_q_b1
+      );
+      
+      tag_address_b1 <= std_logic_vector(read_index1(13 downto 5));
+      read_hit1      <= '1' when (unsigned(tag_q_b1(17 downto 0)) = read_addrCompare1(31 downto 14) and tag_q_b1(18) = '1') else '0';
+      
+      itagram2 : entity mem.RamMLAB
+      generic map
+      (
+         width      => 19, -- 18 bits(31..14) of address + 1 bit valid
+         widthad    => 9
+      )
+      port map
+      (
+         inclock    => clk93,
+         wren       => tag_wren_a,
+         data       => tag_data_a,
+         wraddress  => tag_address_a,
+         rdaddress  => tag_address_b2,
+         q          => tag_q_b2
+      );
+      
+      tag_address_b2 <= std_logic_vector(read_index2(13 downto 5));
+      read_hit2      <= '1' when (unsigned(tag_q_b2(17 downto 0)) = read_addrCompare2(31 downto 14) and tag_q_b2(18) = '1') else '0';
+   end generate;
+
+   g_single_tag : if SINGLE_TAG_RAM generate
+      signal tag_cmp_addr : unsigned(17 downto 0);
+   begin
+      itagram1 : entity mem.RamMLAB
+      generic map
+      (
+         width      => 19, -- 18 bits(31..14) of address + 1 bit valid
+         widthad    => 9
+      )
+      port map
+      (
+         inclock    => clk93,
+         wren       => tag_wren_a,
+         data       => tag_data_a,
+         wraddress  => tag_address_a,
+         rdaddress  => tag_address_b1,
+         q          => tag_q_b1
+      );
+
+      tag_address_b1 <= std_logic_vector(read_index2(13 downto 5)) when (read_select = '1') else std_logic_vector(read_index1(13 downto 5));
+      tag_cmp_addr   <= read_addrCompare2(31 downto 14)            when (read_select = '1') else read_addrCompare1(31 downto 14);
+      read_hit       <= '1' when (unsigned(tag_q_b1(17 downto 0)) = tag_cmp_addr and tag_q_b1(18) = '1') else '0';
+   end generate;
 
    --------- data
    

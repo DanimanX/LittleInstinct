@@ -3343,7 +3343,8 @@ begin
    icpu_instrcache : entity work.cpu_instrcache
    generic map
    (
-      LITTLE_ENDIAN => LITTLE_ENDIAN
+      LITTLE_ENDIAN  => LITTLE_ENDIAN,
+      SINGLE_TAG_RAM => true
    )
    port map
    (

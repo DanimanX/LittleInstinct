@@ -745,7 +745,7 @@ module ki_memory_bridge #(
   end
 
   logic       ki1_bg_sig_ok = 1'b0;
-  logic [1:0] bg_stub_line  = 2'd0; // 0..3 for 0x0803_0BA0..0x0803_0C00
+  logic [5:0] stub_line     = 6'd0; // 0..63 in unified 256x64 M10K stub_rom
   logic [1:0] bg_stub_beat  = 2'd0; // 0..3 qword within 32-byte line
 
   // The framebuffer pages are below 0x80000, so 19 bits compare them; an
@@ -772,113 +772,35 @@ module ki_memory_bridge #(
   // Armed when line 8D60 arrives from SDRAM with the game's `or a0,t2,zero`
   // at 8D78, disarmed by any CPU store into either range.
   logic       pano_sig_ok = 1'b0;
-  logic       stub_pano   = 1'b0;   // BG_STUB_RETURN serves the pano ROM
-  logic [2:0] pano_line   = 3'd0;
   wire pano_in_d = (active_address >= 32'h0801_8d60) && (active_address <= 32'h0801_8ddf);
   wire pano_in_e = (active_address >= 32'h0801_8e20) && (active_address <= 32'h0801_8e9f);
   wire pano_stub_hit = pano_sig_ok && active_rnw && active_req64 &&
                        (active_size == 3'd4) && (pano_in_d || pano_in_e);
 
-  function automatic logic [63:0] pano_stub_qword(input logic [4:0] idx);
-    case (idx)
-      5'd0: pano_stub_qword = 64'h00063040_24c6fec0;
-      5'd1: pano_stub_qword = 64'h00004012_240a0014;
-      5'd2: pano_stub_qword = 64'h00681821_00084040;
-      5'd3: pano_stub_qword = 64'h8d040224_3c08b000;
-      5'd4: pano_stub_qword = 64'h00002025_bc1d0000;
-      5'd5: pano_stub_qword = 64'h00000000_00000000;
-      5'd6: pano_stub_qword = 64'h00000000_00000000;
-      5'd7: pano_stub_qword = 64'had030200_240b0050;
-      5'd8: pano_stub_qword = 64'had0b0228_ad030208;
-      5'd9: pano_stub_qword = 64'had060210_ad00022c;
-      5'd10: pano_stub_qword = 64'had070214_ad020218;
-      5'd11: pano_stub_qword = 64'had00023c_0a006372;
-      5'd12: pano_stub_qword = 64'h00000000_00000000;
-      5'd13: pano_stub_qword = 64'h8faa0004_8fbf0000;
-      5'd14: pano_stub_qword = 64'h8fac000c_8fab0008;
-      5'd15: pano_stub_qword = 64'h27bd0010_03e00008;
-      5'd16: pano_stub_qword = 64'h00052840_00a09025;
-      5'd17: pano_stub_qword = 64'h000c6040_000b5840;
-      5'd18: pano_stub_qword = 64'h1140001b_00832021;
-      5'd19: pano_stub_qword = 64'h3c08b000_00a32821;
-      5'd20: pano_stub_qword = 64'hbc1d0000_8d060224;
-      5'd21: pano_stub_qword = 64'h3c0e8000_00003025;
-      5'd22: pano_stub_qword = 64'h00000000_35ce4000;
-      5'd23: pano_stub_qword = 64'had040200_00000000;
-      5'd24: pano_stub_qword = 64'had090228_ad050208;
-      5'd25: pano_stub_qword = 64'had0b0210_ad0a022c;
-      5'd26: pano_stub_qword = 64'had070214_ad020218;
-      5'd27: pano_stub_qword = 64'had0c023c_0a0063a3;
-      5'd28: pano_stub_qword = 64'h00000000_00000000;
-      5'd29: pano_stub_qword = 64'h8fbf0000_00000000;
-      5'd30: pano_stub_qword = 64'h8fab0008_8faa0004;
-      5'd31: pano_stub_qword = 64'h03e00008_8fac000c;
-      default: pano_stub_qword = 64'd0;
-    endcase
-  endfunction
-
-  // 0x1000_0200..023F the registers, 0x1000_0240..027F (V250) the triangle
-  // queue. A queue write waits while the queue is full; a register write
-  // while triangles are queued or drawn, which the engine would not take.
-  // V250: KI1's floor span routines (0x8801C740, 0x8801C820) handed to
-  // ki_bg_accel's triangle queue. The first line of each is served with two
-  // instructions that jump to the stub (tools/gen_floor_stub.py) at
-  // 0x8FFF_F000 with the direction in t5; the stub's own lines are served
-  // there always (nothing else lives at 0x0FFF_F000). Each entry line arms
-  // when it arrives from SDRAM with the game's `slti at,a3,240` second, and
-  // both disarm on any CPU store into 0x0801_C740..0x0801_C8FF.
   logic       floor_ok0 = 1'b0, floor_ok1 = 1'b0;
-  logic [1:0] stub_floor = 2'd0;     // BG_STUB_RETURN serves 1: an entry line, 2: the stub
-  logic       floor_dir  = 1'b0;
-  logic [2:0] floor_line = 3'd0;
+  logic       tv_ok = 1'b0;
+  logic       aa_l_ok = 1'b0, aa_r_ok = 1'b0;
+  logic       aah_l_ok = 1'b0, aah_r_ok = 1'b0;
+  logic       tex_l_ok = 1'b0, tex_r_ok = 1'b0;
+  logic       c744_ok = 1'b0, c920_ok = 1'b0, fill_ok = 1'b0, add_ok = 1'b0;
   wire floor_fill = active_rnw && active_req64 && (active_size == 3'd4);
   wire floor_e0   = floor_ok0 && (active_address[31:5] == 27'h040_0e3a);   // 0x0801_C740
   wire floor_e1   = floor_ok1 && (active_address[31:5] == 27'h040_0e41);   // 0x0801_C820
-  wire floor_st   = (active_address[31:8] == 24'h0F_FFF0);
-  wire floor_hit  = floor_fill && (floor_e0 || floor_e1 || floor_st);
-// tools/gen_floor_stub.py: 48 instructions, 6 lines at 0x8ffff000
-  function automatic logic [63:0] floor_entry_qword(input logic dir, input logic [1:0] beat);
-    case ({dir, beat})
-      3'd0: floor_entry_qword = 64'h340d0000_0bfffc00;
-      3'd1: floor_entry_qword = 64'hafbf0000_14200002;
-      3'd2: floor_entry_qword = 64'h24e70001_240700ef;
-      3'd3: floor_entry_qword = 64'h1020002c_00a7082a;
-      3'd4: floor_entry_qword = 64'h340d0001_0bfffc00;
-      3'd5: floor_entry_qword = 64'hafbf0000_14200002;
-      3'd6: floor_entry_qword = 64'h24e70001_240700ef;
-      3'd7: floor_entry_qword = 64'h1020002c_00a7082a;
-      default: floor_entry_qword = 64'd0;
-    endcase
-  endfunction
-  function automatic logic [63:0] floor_stub_qword(input logic [4:0] idx);
-    case (idx)
-      5'd0: floor_stub_qword = 64'h14200002_28e100f0;
-      5'd1: floor_stub_qword = 64'h240700ef_00000000;
-      5'd2: floor_stub_qword = 64'h00e57023_24e70001;
-      5'd3: floor_stub_qword = 64'h00000000_19c00027;
-      5'd4: floor_stub_qword = 64'hbf99ffe0_bf99ffc0;
-      5'd5: floor_stub_qword = 64'hbf990020_bf990000;
-      5'd6: floor_stub_qword = 64'hbf990060_bf990040;
-      5'd7: floor_stub_qword = 64'hbf9900a0_bf990080;
-      5'd8: floor_stub_qword = 64'h3c14b000_bc1d0000;
-      5'd9: floor_stub_qword = 64'hae840240_010e0018;
-      5'd10: floor_stub_qword = 64'hae880248_ae860244;
-      5'd11: floor_stub_qword = 64'hae910250_ae89024c;
-      5'd12: floor_stub_qword = 64'hae930258_ae920254;
-      5'd13: floor_stub_qword = 64'hae830260_ae9c025c;
-      5'd14: floor_stub_qword = 64'hae8e0268_ae850264;
-      5'd15: floor_stub_qword = 64'h0000a812_ae8d027c;
-      5'd16: floor_stub_qword = 64'h00952021_000eb240;
-      5'd17: floor_stub_qword = 64'h00761821_012e0018;
-      5'd18: floor_stub_qword = 64'h00761821_000eb1c0;
-      5'd19: floor_stub_qword = 64'h00e02825_0000a812;
-      5'd20: floor_stub_qword = 64'h022e0018_00d53021;
-      5'd21: floor_stub_qword = 64'h00000000_00000000;
-      5'd22: floor_stub_qword = 64'h02759821_0000a812;
-      5'd23: floor_stub_qword = 64'h00000000_03e00008;
-      default: floor_stub_qword = 64'd0;
-    endcase
-  endfunction
+  wire tv_e       = tv_ok     && (active_address[31:5] == 27'h040_0b0c);   // 0x0801_6180
+  wire aa_l_e     = aa_l_ok   && (active_address[31:5] == 27'h040_0e7c);   // 0x0801_CF80
+  wire aa_r_e     = aa_r_ok   && (active_address[31:5] == 27'h040_0e98);   // 0x0801_D300
+  wire aah_l_e    = aah_l_ok  && (active_address[31:5] == 27'h040_0e8b);   // 0x0801_D160
+  wire aah_r_e    = aah_r_ok  && (active_address[31:5] == 27'h040_0ea7);   // 0x0801_D4E0
+  wire aah_lp_e   = (aa_l_ok || aah_l_ok) && (active_address[31:5] == 27'h040_0e87); // 0x0801_D0E0 dead lh prologue
+  wire aah_rp_e   = (aa_r_ok || aah_r_ok) && (active_address[31:5] == 27'h040_0ea3); // 0x0801_D460 dead lh prologue
+  wire tex_l_e    = tex_l_ok  && (active_address[31:5] == 27'h040_0dcd);   // 0x0801_B9A0
+  wire tex_r_e    = tex_r_ok  && (active_address[31:5] == 27'h040_0dd7);   // 0x0801_BAE0
+  wire c744_e     = c744_ok   && (active_address[31:5] == 27'h040_063b);   // 0x0800_C760
+  wire c920_e     = c920_ok   && (active_address[31:5] == 27'h040_0649);   // 0x0800_C920
+  wire fill_e     = fill_ok   && (active_address[31:5] == 27'h040_0c60);   // 0x0801_8C00
+  wire add_e      = add_ok    && (active_address[31:5] == 27'h040_0b3e);   // 0x0801_67C0
+  wire floor_st   = (active_address[31:10] == 22'h03_FFFC);                // 0x0FFF_F000..03FF
+  wire floor_hit  = floor_fill && (floor_e0 || floor_e1 || tv_e || aa_l_e || aa_r_e || aah_l_e || aah_r_e || aah_lp_e || aah_rp_e || tex_l_e || tex_r_e || c744_e || c920_e || fill_e || add_e || floor_st);
 
   wire bg_mmio_selected = (active_address[31:7] == 25'h020_0004);
   wire bg_mmio_wait_stall = bg_mmio_selected && active_rnw &&
@@ -891,27 +813,291 @@ module ki_memory_bridge #(
                      (active_address >= 32'h0803_0ba0) &&
                      (active_address <= 32'h0803_0c1f);
 
-  function automatic logic [63:0] bg_stub_qword(input logic [3:0] idx);
-    case (idx)
-      4'd0:  bg_stub_qword = 64'h34090200_3c088000; // lui $t0,0x8000; ori $t1,$0,512 (16KB D$)
-      4'd1:  bg_stub_qword = 64'h2529ffff_bd010000; // cache 0x01,0($t0); addiu $t1,$t1,-1
-      4'd2:  bg_stub_qword = 64'h25080020_1520fffd; // bne $t1,$0,-3; addiu $t0,$t0,32
-      4'd3:  bg_stub_qword = 64'h44090000_3c08b000; // lui $t0,0xB000; mfc1 $t1,$f0
-      4'd4:  bg_stub_qword = 64'h44090800_ad090200; // sw $t1,0x200($t0); mfc1 $t1,$f1
-      4'd5:  bg_stub_qword = 64'h44091000_ad090204; // sw $t1,0x204($t0); mfc1 $t1,$f2
-      4'd6:  bg_stub_qword = 64'h44092000_ad090208; // sw $t1,0x208($t0); mfc1 $t1,$f4
-      4'd7:  bg_stub_qword = 64'h44092800_ad09020c; // sw $t1,0x20c($t0); mfc1 $t1,$f5
-      4'd8:  bg_stub_qword = 64'had170214_ad090210; // sw $t1,0x210($t0); sw $r23,0x214($t0)
-      4'd9:  bg_stub_qword = 64'had1b021c_ad1a0218; // sw $r26,0x218($t0); sw $r27,0x21c($t0)
-      4'd10: bg_stub_qword = 64'had080224_ad020220; // sw $r2,0x220($t0); sw $t0,0x224($t0) (GO)
-      4'd11: bg_stub_qword = 64'h8d090200_8d090224; // lw $t1,0x224($t0) (WAIT); lw $t1,0x200($t0)
-      4'd12: bg_stub_qword = 64'h8d090204_44890000; // mtc1 $t1,$f0; lw $t1,0x204($t0)
-      4'd13: bg_stub_qword = 64'h8d170214_44890800; // mtc1 $t1,$f1; lw $r23,0x214($t0)
-      4'd14: bg_stub_qword = 64'h03e00008_4404a000; // mfc1 $r4,$f20; jr $ra
-      4'd15: bg_stub_qword = 64'h00000000_27bd0008; // addiu $sp,$sp,8; nop
-      default: bg_stub_qword = 64'd0;
-    endcase
-  endfunction
+  // Unified 256 x 64-bit M10K ROM holding all KI1 accelerator stubs & entry lines.
+  (* ramstyle = "M10K" *) logic [63:0] stub_rom [0:255];
+  initial begin
+    for (int i = 0; i < 256; i++) stub_rom[i] = 64'd0;
+    // Lines 0..3 (qwords 0..15): bg_stub (0x0803_0BA0..0C1F)
+    stub_rom[0]   = 64'h34090200_3c088000;
+    stub_rom[1]   = 64'h2529ffff_bd010000;
+    stub_rom[2]   = 64'h25080020_1520fffd;
+    stub_rom[3]   = 64'h44090000_3c08b000;
+    stub_rom[4]   = 64'h44090800_ad090200;
+    stub_rom[5]   = 64'h44091000_ad090204;
+    stub_rom[6]   = 64'h44092000_ad090208;
+    stub_rom[7]   = 64'h44092800_ad09020c;
+    stub_rom[8]   = 64'had170214_ad090210;
+    stub_rom[9]   = 64'had1b021c_ad1a0218;
+    stub_rom[10]  = 64'had080224_ad020220;
+    stub_rom[11]  = 64'h8d090200_8d090224;
+    stub_rom[12]  = 64'h8d090204_44890000;
+    stub_rom[13]  = 64'h8d170214_44890800;
+    stub_rom[14]  = 64'h03e00008_4404a000;
+    stub_rom[15]  = 64'h00000000_27bd0008;
+    // Lines 4..11 (qwords 16..47): pano_stub (0x0801_8D60..8DDF, 8E20..8E9F)
+    stub_rom[16]  = 64'h00063040_24c6fec0;
+    stub_rom[17]  = 64'h00004012_240a0014;
+    stub_rom[18]  = 64'h00681821_00084040;
+    stub_rom[19]  = 64'h8d040224_3c08b000;
+    stub_rom[20]  = 64'h00002025_bc1d0000;
+    stub_rom[21]  = 64'h00000000_24630008; // addiu $3,$3,8 (match original 8($3) offset!)
+    stub_rom[22]  = 64'h00000000_00000000;
+    stub_rom[23]  = 64'had030200_240b0050;
+    stub_rom[24]  = 64'had0b0228_ad030208;
+    stub_rom[25]  = 64'had060210_ad00022c;
+    stub_rom[26]  = 64'had070214_ad020218;
+    stub_rom[27]  = 64'had00023c_0a006372;
+    stub_rom[28]  = 64'h00000000_00000000;
+    stub_rom[29]  = 64'h8faa0004_8fbf0000;
+    stub_rom[30]  = 64'h8fac000c_8fab0008;
+    stub_rom[31]  = 64'h27bd0010_03e00008;
+    stub_rom[32]  = 64'h00052840_00a09025;
+    stub_rom[33]  = 64'h000c6040_000b5840;
+    stub_rom[34]  = 64'h1140001b_00832021;
+    stub_rom[35]  = 64'h3c08b000_00a32821;
+    stub_rom[36]  = 64'hbc1d0000_8d060224;
+    stub_rom[37]  = 64'h3c0e8000_00003025;
+    stub_rom[38]  = 64'h24a50008_24840008; // addiu $4,$4,8; addiu $5,$5,8 (match original 8($4)/8($5)!)
+    stub_rom[39]  = 64'had040200_00000000;
+    stub_rom[40]  = 64'had090228_ad050208;
+    stub_rom[41]  = 64'had0b0210_ad0a022c;
+    stub_rom[42]  = 64'had070214_ad020218;
+    stub_rom[43]  = 64'had0c023c_0a0063a3;
+    stub_rom[44]  = 64'h00000000_00000000;
+    stub_rom[45]  = 64'h8fbf0000_00000000;
+    stub_rom[46]  = 64'h8fab0008_8faa0004;
+    stub_rom[47]  = 64'h03e00008_8fac000c;
+    // Lines 12..17 (qwords 48..71): floor_stub (0x8FFFF000..0BF)
+    stub_rom[48]  = 64'h14200002_28e100f0;
+    stub_rom[49]  = 64'h240700ef_00000000;
+    stub_rom[50]  = 64'h00e57023_24e70001;
+    stub_rom[51]  = 64'h00000000_19c00027;
+    stub_rom[52]  = 64'hbf99ffe0_bf99ffc0;
+    stub_rom[53]  = 64'hbf990020_bf990000;
+    stub_rom[54]  = 64'hbf990060_bf990040;
+    stub_rom[55]  = 64'hbf9900a0_bf990080;
+    stub_rom[56]  = 64'h3c14b000_bc1d0000;
+    stub_rom[57]  = 64'hae840240_010e0018;
+    stub_rom[58]  = 64'hae880248_ae860244;
+    stub_rom[59]  = 64'hae910250_ae89024c;
+    stub_rom[60]  = 64'hae930258_ae920254;
+    stub_rom[61]  = 64'hae830260_ae9c025c;
+    stub_rom[62]  = 64'hae8e0268_ae850264;
+    stub_rom[63]  = 64'h0000a812_ae8d027c;
+    stub_rom[64]  = 64'h00952021_000eb240;
+    stub_rom[65]  = 64'h00761821_012e0018;
+    stub_rom[66]  = 64'h00761821_000eb1c0;
+    stub_rom[67]  = 64'h00e02825_0000a812;
+    stub_rom[68]  = 64'h022e0018_00d53021;
+    stub_rom[69]  = 64'h00000000_00000000;
+    stub_rom[70]  = 64'h02759821_0000a812;
+    stub_rom[71]  = 64'h00000000_03e00008;
+    // Lines 18..19 (qwords 72..79): RLE_PAD1 (0x8FFFF100..13F) -> Mode 12 repeat-row copy
+    stub_rom[72]  = 64'h2409000c_240e0003;
+    stub_rom[73]  = 64'had0d0260_ad0c025c;
+    stub_rom[74]  = 64'had09027c_ad0e0268;
+    stub_rom[75]  = 64'h256bffff_258c0280;
+    stub_rom[76]  = 64'h25ad0780_1560fff9;
+    stub_rom[77]  = 64'h000751c0_00075a40;
+    stub_rom[78]  = 64'h01eb6821_016a5821;
+    stub_rom[79]  = 64'h25acfd80_0bfffcfa;
+    // Lines 20..22 (qwords 80..91): TV_STUB (0x8FFFF140..19F)
+    stub_rom[80]  = 64'h00602025_bc1d0000;
+    stub_rom[81]  = 64'hbc950000_24050027;
+    stub_rom[82]  = 64'hbc950040_bc950020;
+    stub_rom[83]  = 64'hbc950080_bc950060;
+    stub_rom[84]  = 64'h14a0fff9_24a5ffff;
+    stub_rom[85]  = 64'h3c06b000_24840788;
+    stub_rom[86]  = 64'hacc30260_acc2025c;
+    stub_rom[87]  = 64'hacc7027c_24070003;
+    stub_rom[88]  = 64'h00000000_0a005876;
+    // ADD_STUB2 (0x8FFFF168..17F, qwords 89..91) -> Mode 13 additive glow blit
+    stub_rom[89]  = 64'haef60264_aee20260;
+    stub_rom[90]  = 64'h2416000d_aee70268;
+    stub_rom[91]  = 64'haef6027c_0a005a0f;
+    // Lines 23..24 (qwords 92..99): AA_STUB (0x8FFFF1A0..1DF)
+    stub_rom[92]  = 64'h3c0db000_bc1d0000;
+    stub_rom[93]  = 64'hada40240_00e57023;
+    stub_rom[94]  = 64'hada30260_adaa0248;
+    stub_rom[95]  = 64'hadae0268_ada50264;
+    stub_rom[96]  = 64'h8fbf0000_ada8027c;
+    stub_rom[97]  = 64'h27bd0004_03e00008;
+    // Line 25 (qwords 100..103): floor_e0 (0x0801_C740)
+    stub_rom[100] = 64'h340d0000_0bfffc00;
+    stub_rom[101] = 64'hafbf0000_14200002;
+    stub_rom[102] = 64'h24e70001_240700ef;
+    stub_rom[103] = 64'h1020002c_00a7082a;
+    // Line 26 (qwords 104..107): floor_e1 (0x0801_C820)
+    stub_rom[104] = 64'h340d0001_0bfffc00;
+    stub_rom[105] = 64'hafbf0000_14200002;
+    stub_rom[106] = 64'h24e70001_240700ef;
+    stub_rom[107] = 64'h1020002c_00a7082a;
+    // Line 27 (qwords 108..111): tex_l_e (0x0801_B9A0) -> j 0x8FFFF200; addiu $13,$0,6 at words 3..4
+    stub_rom[108] = 64'h0a006d10_00000000;
+    stub_rom[109] = 64'h0bfffc80_00000000;
+    stub_rom[110] = 64'h14200002_240d0006;
+    stub_rom[111] = 64'h240700ef_afbf0000;
+    // Line 28 (qwords 112..115): tv_e (0x0801_6180)
+    stub_rom[112] = 64'h24050027_00a42021;
+    stub_rom[113] = 64'h0bfffc50_00641821;
+    stub_rom[114] = 64'h84460000_00000000;
+    stub_rom[115] = 64'h2484ffff_84470004;
+    // Line 29 (qwords 116..119): aa_l_e (0x0801_CF80)
+    stub_rom[116] = 64'h00000000_10200034;
+    stub_rom[117] = 64'h24080004_0bfffc68;
+    stub_rom[118] = 64'h00084040_00044403;
+    stub_rom[119] = 64'h10200029_2901027d;
+    // Line 30 (qwords 120..123): aa_r_e (0x0801_D300)
+    stub_rom[120] = 64'h00000000_10200035;
+    stub_rom[121] = 64'h24080005_0bfffc68;
+    stub_rom[122] = 64'h00084040_00044403;
+    stub_rom[123] = 64'h1020002a_2901027d;
+    // Line 31 (qwords 124..127): tex_r_e (0x0801_BAE0) -> j 0x8FFFF200; addiu $13,$0,7 at words 3..4
+    stub_rom[124] = 64'h03e00008_27bd0004;
+    stub_rom[125] = 64'h0bfffc80_00000000;
+    stub_rom[126] = 64'h14200002_240d0007;
+    stub_rom[127] = 64'h240700ef_afbf0000;
+    // Lines 32..38 (qwords 128..155): TEX_STUB (0x8FFFF200..2DF)
+    stub_rom[128] = 64'h14200002_28e100f0;
+    stub_rom[129] = 64'h240700ef_00000000;
+    stub_rom[130] = 64'h00e57023_24e70001;
+    stub_rom[131] = 64'h00000000_19c00028;
+    stub_rom[132] = 64'h3c18b000_bc1d0000;
+    stub_rom[133] = 64'haf040240_010e0018;
+    stub_rom[134] = 64'haf080248_af060244;
+    stub_rom[135] = 64'haf100250_af09024c;
+    stub_rom[136] = 64'haf140258_af120254;
+    stub_rom[137] = 64'haf030260_af1c025c;
+    stub_rom[138] = 64'haf0e0268_af050264;
+    stub_rom[139] = 64'haf130270_af11026c;
+    stub_rom[140] = 64'haf1e0278_af150274;
+    stub_rom[141] = 64'h0000c812_af0d027c;
+    stub_rom[142] = 64'h00992021_000e6a40;
+    stub_rom[143] = 64'h006d1821_012e0018;
+    stub_rom[144] = 64'h006d1821_000e69c0;
+    stub_rom[145] = 64'h00e02825_0000c812;
+    stub_rom[146] = 64'h020e0018_00d93021;
+    stub_rom[147] = 64'h00000000_00000000;
+    stub_rom[148] = 64'h0299a021_0000c812;
+    stub_rom[149] = 64'h00000000_022e0018;
+    stub_rom[150] = 64'h0000c812_00000000;
+    stub_rom[151] = 64'h03e00008_02b9a821;
+    // Line 38 (qwords 152..155): ADD_STUB1 (0x8FFFF2C0..2DF)
+    stub_rom[152] = 64'h01956021_0006a8c0;
+    stub_rom[153] = 64'h3c17b000_01555021;
+    stub_rom[154] = 64'haeea024c_aeec0248;
+    stub_rom[155] = 64'haee3025c_0bfffc5a;
+    // Lines 39..41 (qwords 156..167): AAH_STUB (0x8FFFF2E0..33F)
+    // Loops directly to 0x8801D11C / 0x8801D4A0 or returns via 0x8801D27C,
+    // bypassing the original dead-code lh 0($9) epilogue that stalled on bg_tri_active.
+    stub_rom[156] = 64'h02287023_bc1d0000;
+    stub_rom[157] = 64'h3c13b000_11a00002;
+    stub_rom[158] = 64'h000e7042_000e7023;
+    stub_rom[159] = 64'hae68025c_ae700248;
+    stub_rom[160] = 64'hae6e0268_ae690260;
+    stub_rom[161] = 64'hae6e027c_25ae0008;
+    stub_rom[162] = 64'h008a2020_20a50001;
+    stub_rom[163] = 64'h24630280_14a70002;
+    stub_rom[164] = 64'h00000000_0a00749f;
+    stub_rom[165] = 64'h00000000_15a00002;
+    stub_rom[166] = 64'h00000000_0a007447;
+    stub_rom[167] = 64'h00000000_0a007528;
+    // Lines 42..43 (qwords 168..175): C744_STUB (0x8FFFF340..37F)
+    stub_rom[168] = 64'h00000000_18e0000d;
+    stub_rom[169] = 64'h8d2a0224_3c09b000;
+    stub_rom[170] = 64'h240a0050_bc1d0000;
+    stub_rom[171] = 64'had250208_ad250200;
+    stub_rom[172] = 64'had20022c_ad2a0228;
+    stub_rom[173] = 64'had270214_ad280210;
+    stub_rom[174] = 64'had20023c_ad260218;
+    stub_rom[175] = 64'h00000000_03e00008;
+    // Lines 44..45 (qwords 176..183): RLE_STUB (0x8FFFF380..3BF)
+    stub_rom[176] = 64'hbc1d0000_18e0000d;
+    stub_rom[177] = 64'had05025c_3c08b000;
+    stub_rom[178] = 64'had070268_ad060260;
+    stub_rom[179] = 64'had09027c_2409000a;
+    stub_rom[180] = 64'h11400004_87ca001e;
+    stub_rom[181] = 64'h25ec0000_240b0004;
+    stub_rom[182] = 64'h25edec00_0bfffc40;
+    stub_rom[183] = 64'h00000000_03e00008;
+    // Lines 46..47 (qwords 184..191): FILL_STUB (0x8FFFF3C0..3E7) + RLE_PAD2 (0x8FFFF3E8..3FF)
+    stub_rom[184] = 64'h3c08b000_bc1d0000;
+    stub_rom[185] = 64'had020260_ad09025c;
+    stub_rom[186] = 64'h2407000b_ad060268;
+    stub_rom[187] = 64'h8fbf0000_ad07027c;
+    stub_rom[188] = 64'h27bd0008_03e00008;
+    stub_rom[189] = 64'had0d0260_ad0c025c;
+    stub_rom[190] = 64'had0e0268_240e000a;
+    stub_rom[191] = 64'had09027c_03e00008;
+    // Line 48 (qwords 192..195): aah_l_e (0x0801_D160) -> j 0x8FFFF2E0; addiu $13,$0,0
+    stub_rom[192] = 64'h01034020_02238820;
+    stub_rom[193] = 64'h01234820_22310002;
+    stub_rom[194] = 64'h00009825_1111002a;
+    stub_rom[195] = 64'h240d0000_0bfffcb8;
+    // Line 49 (qwords 196..199): aah_r_e (0x0801_D4E0) -> j 0x8FFFF2E0; addiu $13,$0,1
+    stub_rom[196] = 64'h02238820_2411027c;
+    stub_rom[197] = 64'h2231fffe_01034020;
+    stub_rom[198] = 64'h1111002a_01234820;
+    stub_rom[199] = 64'h240d0001_0bfffcb8;
+    // Line 50 (qwords 200..203): c744_e (0x0800_C760) -> j 0x8FFFF340; nop at words 6..7
+    stub_rom[200] = 64'h87c7000a_00c33021;
+    stub_rom[201] = 64'h00002812_2508fd80;
+    stub_rom[202] = 64'h00000000_00a42821;
+    stub_rom[203] = 64'h00000000_0bfffcd0;
+    // Line 51 (qwords 204..207): c920_e (0x0800_C920) -> j 0x8FFFF380; nop at words 2..3
+    stub_rom[204] = 64'h24c8027e_87c70014;
+    stub_rom[205] = 64'h00000000_0bfffce0;
+    stub_rom[206] = 64'h90ac0002_90ab0001;
+    stub_rom[207] = 64'h000b5a00_24a50003;
+    // Line 52 (qwords 208..211): fill_e (0x0801_8C00) -> j 0x8FFFF3C0; nop at words 1..2
+    stub_rom[208] = 64'h0bfffcf0_00481021;
+    stub_rom[209] = 64'hfc490000_00000000;
+    stub_rom[210] = 64'h24420008_1500fffd;
+    stub_rom[211] = 64'h14c0fff9_24c6ffff;
+    // Line 53 (qwords 212..215): aah_lp_e (0x0801_D0E0) -> j 0x8FFFF310; addiu $13,$0,0
+    stub_rom[212] = 64'h240d0000_0bfffcc4;
+    stub_rom[213] = 64'h850e0000_852d0000;
+    stub_rom[214] = 64'h000e7043_000d6843;
+    stub_rom[215] = 64'h31ce3def_31ad3def;
+    // Line 54 (qwords 216..219): aah_rp_e (0x0801_D460) -> nop; j 0x8FFFF310; addiu $13,$0,1
+    stub_rom[216] = 64'h0bfffcc4_00000000;
+    stub_rom[217] = 64'h852d0000_240d0001;
+    stub_rom[218] = 64'h000d6843_850e0000;
+    stub_rom[219] = 64'h31ad3def_000e7043;
+    // Line 55 (qwords 220..223): add_e (0x0801_67C0) -> cache 0x1d; j 0x8FFFF2C0; sll $22,$6,2
+    stub_rom[220] = 64'h014b5023_000c6040;
+    stub_rom[221] = 64'h00491021_10c0001c;
+    stub_rom[222] = 64'h0bfffcb0_bc1d0000;
+    stub_rom[223] = 64'h0016b83e_0006b080;
+  end
+
+  wire [8:0] bg_stub_off_w = active_address[8:0] - 9'h1a0;
+  wire [5:0] stub_line_next =
+      floor_hit     ? (floor_st ? (active_address[9] ? (6'd32 + {2'd0, active_address[8:5]}) :
+                                   active_address[8] ? (6'd18 + {3'd0, active_address[7:5]})
+                                                     : (6'd12 + {3'd0, active_address[7:5]})) :
+                       add_e    ? 6'd55 :
+                       aah_rp_e ? 6'd54 :
+                       aah_lp_e ? 6'd53 :
+                       fill_e   ? 6'd52 :
+                       c920_e   ? 6'd51 :
+                       c744_e   ? 6'd50 :
+                       aah_r_e  ? 6'd49 :
+                       aah_l_e  ? 6'd48 :
+                       tex_r_e  ? 6'd31 :
+                       aa_r_e   ? 6'd30 :
+                       aa_l_e   ? 6'd29 :
+                       tv_e     ? 6'd28 :
+                       tex_l_e  ? 6'd27 :
+                       floor_e1 ? 6'd26 : 6'd25) :
+      pano_stub_hit ? (6'd4 + {3'd0, pano_in_d ? (active_address[7:5] - 3'd3)
+                                               : (active_address[7:5] + 3'd3)}) :
+                      {4'd0, bg_stub_off_w[6:5]};
+  wire [7:0] stub_rom_raddr = (state == BG_STUB_RETURN) ? {stub_line, bg_stub_beat + 2'd1}
+                                                        : {stub_line_next, 2'd0};
+  logic [63:0] stub_rom_q;
+  always_ff @(posedge clk)
+    stub_rom_q <= stub_rom[stub_rom_raddr];
 
   // ---- dirty-line write gather -------------------------------------------
   // A 32-byte dirty line reaches the bridge as four consecutive full-mask
@@ -1333,11 +1519,75 @@ module ki_memory_bridge #(
       if (operation_address == 32'h0801_c740) floor_ok0 <= 1'b1;
       if (operation_address == 32'h0801_c820) floor_ok1 <= 1'b1;
     end
+    if (sdram_data_valid && (state == SDRAM_READ_WAIT) && (read_words_remaining == 5'd8) &&
+        (sdram_read_data == 32'h28e1_00f0)) begin
+      if (operation_address == 32'h0801_b9a0) tex_l_ok <= 1'b1;
+      if (operation_address == 32'h0801_bae0) tex_r_ok <= 1'b1;
+    end
+    if (sdram_data_valid && (state == SDRAM_READ_WAIT) && (read_words_remaining == 5'd10) &&
+        (operation_address == 32'h0801_6180) && (sdram_read_data == 32'h2404_003a))
+      tv_ok <= 1'b1;
+    if (sdram_data_valid && (state == SDRAM_READ_WAIT) && (read_words_remaining == 5'd12) &&
+        (operation_address == 32'h0801_cf80) && (sdram_read_data == 32'h18a0_002e))
+      aa_l_ok <= 1'b1;
+    if (sdram_data_valid && (state == SDRAM_READ_WAIT) && (read_words_remaining == 5'd12) &&
+        (operation_address == 32'h0801_d300) && (sdram_read_data == 32'h18a0_002f))
+      aa_r_ok <= 1'b1;
+    if (sdram_data_valid && (state == SDRAM_READ_WAIT) && (read_words_remaining == 5'd8) &&
+        (operation_address == 32'h0801_d160) && (sdram_read_data == 32'h1111_002a))
+      aah_l_ok <= 1'b1;
+    if (sdram_data_valid && (state == SDRAM_READ_WAIT) && (read_words_remaining == 5'd6) &&
+        (operation_address == 32'h0801_d4e0) && (sdram_read_data == 32'h1111_002a))
+      aah_r_ok <= 1'b1;
+    if (sdram_data_valid && (state == SDRAM_READ_WAIT) && (read_words_remaining == 5'd4) &&
+        (operation_address == 32'h0800_c760) && (sdram_read_data == 32'h24c9_0280))
+      c744_ok <= 1'b1;
+    if (sdram_data_valid && (state == SDRAM_READ_WAIT) && (read_words_remaining == 5'd14) &&
+        (operation_address == 32'h0800_c920) && (sdram_read_data == 32'h24c8_027e))
+      c920_ok <= 1'b1;
+    if (sdram_data_valid && (state == SDRAM_READ_WAIT) && (read_words_remaining == 5'd10) &&
+        (operation_address == 32'h0801_8be0) && (sdram_read_data == 32'h8c42_0dc8))
+      fill_ok <= 1'b1;
+    if (sdram_data_valid && (state == SDRAM_READ_WAIT) && (read_words_remaining == 5'd8) &&
+        (operation_address == 32'h0801_67c0) && (sdram_read_data == 32'h3c17_8420))
+      add_ok <= 1'b1;
     if (cpu_request && !cpu_rnw &&
         (cpu_address >= 32'h0801_c740) && (cpu_address <= 32'h0801_c8ff)) begin
       floor_ok0 <= 1'b0;
       floor_ok1 <= 1'b0;
     end
+    if (cpu_request && !cpu_rnw &&
+        (cpu_address >= 32'h0801_b9a0) && (cpu_address <= 32'h0801_bc3f)) begin
+      tex_l_ok <= 1'b0;
+      tex_r_ok <= 1'b0;
+    end
+    if (cpu_request && !cpu_rnw &&
+        (cpu_address >= 32'h0801_6140) && (cpu_address <= 32'h0801_61ff))
+      tv_ok <= 1'b0;
+    if (cpu_request && !cpu_rnw &&
+        (cpu_address >= 32'h0801_cf80) && (cpu_address <= 32'h0801_d05f))
+      aa_l_ok <= 1'b0;
+    if (cpu_request && !cpu_rnw &&
+        (cpu_address >= 32'h0801_d300) && (cpu_address <= 32'h0801_d3df))
+      aa_r_ok <= 1'b0;
+    if (cpu_request && !cpu_rnw &&
+        (cpu_address >= 32'h0801_d160) && (cpu_address <= 32'h0801_d22f))
+      aah_l_ok <= 1'b0;
+    if (cpu_request && !cpu_rnw &&
+        (cpu_address >= 32'h0801_d4e0) && (cpu_address <= 32'h0801_d5af))
+      aah_r_ok <= 1'b0;
+    if (cpu_request && !cpu_rnw &&
+        (cpu_address >= 32'h0800_c740) && (cpu_address <= 32'h0800_c7a7))
+      c744_ok <= 1'b0;
+    if (cpu_request && !cpu_rnw &&
+        (cpu_address >= 32'h0800_c920) && (cpu_address <= 32'h0800_c97f))
+      c920_ok <= 1'b0;
+    if (cpu_request && !cpu_rnw &&
+        (cpu_address >= 32'h0801_8bc0) && (cpu_address <= 32'h0801_8c33))
+      fill_ok <= 1'b0;
+    if (cpu_request && !cpu_rnw &&
+        (cpu_address >= 32'h0801_6780) && (cpu_address <= 32'h0801_685f))
+      add_ok <= 1'b0;
     if (sdram_data_valid && (state == SDRAM_READ_WAIT) &&
         (operation_address == 32'h0801_8d60) && (read_words_remaining == 5'd4) &&
         (sdram_read_data == 32'h0140_2025))
@@ -1489,12 +1739,21 @@ module ki_memory_bridge #(
       vid_read_buffer <= 32'd0;
       ki1_bg_sig_ok <= 1'b0;
       pano_sig_ok <= 1'b0;
-      stub_pano <= 1'b0;
       floor_ok0 <= 1'b0;
       floor_ok1 <= 1'b0;
-      stub_floor <= 2'd0;
+      tv_ok <= 1'b0;
+      aa_l_ok <= 1'b0;
+      aa_r_ok <= 1'b0;
+      aah_l_ok <= 1'b0;
+      aah_r_ok <= 1'b0;
+      c744_ok <= 1'b0;
+      c920_ok <= 1'b0;
+      fill_ok <= 1'b0;
+      add_ok  <= 1'b0;
+      tex_l_ok <= 1'b0;
+      tex_r_ok <= 1'b0;
       perf_bg_arm <= 64'd0;
-      bg_stub_line <= 2'd0;
+      stub_line <= 6'd0;
       bg_stub_beat <= 2'd0;
     end else begin
       case (state)
@@ -1631,37 +1890,12 @@ module ki_memory_bridge #(
                 cpu_done      <= 1'b1;
                 cpu_pending   <= 1'b0;
               end
-            end else if (floor_hit) begin
-              // Same grant as the background stub's, below.
-              stub_floor   <= floor_st ? 2'd2 : 2'd1;
-              floor_dir    <= floor_e1;
-              floor_line   <= active_address[7:5];
+            end else if (floor_hit || pano_stub_hit || bg_stub_hit) begin
+              // Unified M10K stub ROM return: stub_rom_raddr already presented
+              // {stub_line_next, 2'd0} this cycle, so stub_rom_q has beat 0
+              // on the first cycle of BG_STUB_RETURN.
+              stub_line    <= stub_line_next;
               bg_stub_beat <= 2'd0;
-              stub_pano    <= 1'b0;
-              cpu_grant    <= 1'b1;
-              state        <= BG_STUB_RETURN;
-            end else if (pano_stub_hit) begin
-              // Same grant as the background stub's, below.
-              pano_line    <= pano_in_d ? (active_address[7:5] - 3'd3)
-                                        : (active_address[7:5] + 3'd3);
-              bg_stub_beat <= 2'd0;
-              stub_pano    <= 1'b1;
-              stub_floor   <= 2'd0;
-              cpu_grant    <= 1'b1;
-              state        <= BG_STUB_RETURN;
-            end else if (bg_stub_hit) begin
-              // This is a cache-line fill with code in it, so it owes the
-              // instruction cache the same grant every other fill gives it:
-              // cpu_instrcache starts the fill on fill_grant (ram_grant AND
-              // ram_active) and writes the tag valid at ram_done whatever
-              // happened to the beats. Without the grant it marks the line
-              // valid with four beats that only existed on the wire, and the
-              // CPU executes whatever the RAM slot held before.
-              automatic logic [8:0] stub_off = active_address[8:0] - 9'h1a0;
-              bg_stub_line <= stub_off[6:5];
-              bg_stub_beat <= 2'd0;
-              stub_pano    <= 1'b0;
-              stub_floor   <= 2'd0;
               cpu_grant    <= 1'b1;
               state        <= BG_STUB_RETURN;
             end else if (io_selected) begin
@@ -2161,14 +2395,10 @@ module ki_memory_bridge #(
         end
 
         BG_STUB_RETURN: begin
-          automatic logic [63:0] q = (stub_floor == 2'd2) ? floor_stub_qword({floor_line, bg_stub_beat}) :
-                                     (stub_floor == 2'd1) ? floor_entry_qword(floor_dir, bg_stub_beat) :
-                                     stub_pano ? pano_stub_qword({pano_line, bg_stub_beat})
-                                               : bg_stub_qword({bg_stub_line, bg_stub_beat});
-          cpu_cache_data_q       <= q;
+          cpu_cache_data_q       <= stub_rom_q;
           cpu_cache_data_ready_q <= 1'b1;
           if (bg_stub_beat == 2'd3) begin
-            cpu_data_read <= q;
+            cpu_data_read <= stub_rom_q;
             cpu_done      <= 1'b1;
             cpu_pending   <= 1'b0;
             state         <= IDLE;
@@ -2200,7 +2430,7 @@ module ki_memory_bridge #(
   assign fast_ok = !reset && (state == IDLE) && !cpu_pending &&
                    (wb_count == 3'd0) && !done_owed && !fill_tail &&
                    (download_count == 5'd0) && !cpu_hold &&
-                   !bg_busy && !bg_mem_req;
+                   !bg_busy && !bg_tri_active && !bg_mem_req;
 
   // sdram_read is a one-cycle registered pulse in the state machine above, so
   // reading it here sees the previous cycle's value - still exactly one count
