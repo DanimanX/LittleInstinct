@@ -911,7 +911,7 @@ module ki_memory_bridge #(
     stub_rom[86]  = 64'hacc30260_acc2025c;
     stub_rom[87]  = 64'hacc7027c_24070003;
     stub_rom[88]  = 64'h00000000_0a005876;
-    // ADD_STUB2 (0x8FFFF168..17F, qwords 89..91) -> Mode 13 additive glow blit
+    // ADD_STUB2 (0x8FFFF188..19F, qwords 89..91) -> Mode 13 additive glow blit
     stub_rom[89]  = 64'haef60264_aee20260;
     stub_rom[90]  = 64'h2416000d_aee70268;
     stub_rom[91]  = 64'haef6027c_0a005a0f;
@@ -986,7 +986,7 @@ module ki_memory_bridge #(
     stub_rom[152] = 64'h01956021_0006a8c0;
     stub_rom[153] = 64'h3c17b000_01555021;
     stub_rom[154] = 64'haeea024c_aeec0248;
-    stub_rom[155] = 64'haee3025c_0bfffc5a;
+    stub_rom[155] = 64'haee3025c_0bfffc62; // j 0x8FFFF188 (ADD_STUB2); sw $3,0x25c($23)
     // Lines 39..41 (qwords 156..167): AAH_STUB (0x8FFFF2E0..33F)
     // Loops directly to 0x8801D11C / 0x8801D4A0 or returns via 0x8801D27C,
     // bypassing the original dead-code lh 0($9) epilogue that stalled on bg_tri_active.
