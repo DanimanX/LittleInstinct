@@ -61,6 +61,7 @@ python3 tools/package_pocket.py  # Generates Release/sd_card/ and versioned ZIP
 ## License & Credits
 
 - Analogue Pocket port and hardware acceleration by **DanimanX**.
+- Killer Instinct 2 background accelerator (`KI2_ACCEL` build, [docs/KI2_ACCEL.md](docs/KI2_ACCEL.md)) by **EmDav**.
 - Original MiSTer core by **MiSTer-devel** ([Arcade-KillerInstinct_MiSTer](https://github.com/MiSTer-devel/Arcade-KillerInstinct_MiSTer)), vendored under `upstream/`.
 - openFPGA APF framework by **Analogue**.
 - Licensed under the **GNU General Public License v3.0 (GPL-3.0)**.
