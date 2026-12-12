@@ -2025,18 +2025,21 @@ begin
                            end if;
 
                         when 5x"1D" => -- framebuffer sweep (FB_SWEEP)
+                           -- The read-ahead copy goes in every case: an engine
+                           -- that wrote SDRAM behind the CPU (KI2's renderer
+                           -- writes RAM too) may have made it stale.
+                           if (FB_SWEEP and READ_AHEAD) then
+                              if (ra_state = RA_FLIGHT and ra_done = '0') then
+                                 ra_poison <= '1';
+                              else
+                                 ra_state  <= RA_NONE;
+                              end if;
+                           end if;
                            if (FB_SWEEP and fb_seen = '1') then
                               state        <= SWEEP_RD;
                               fb_seen      <= '0';
                               sweep_set    <= (others => '0');
                               tag_addr_cmd <= (others => '0');
-                              if (READ_AHEAD) then
-                                 if (ra_state = RA_FLIGHT and ra_done = '0') then
-                                    ra_poison <= '1';
-                                 else
-                                    ra_state  <= RA_NONE;
-                                 end if;
-                              end if;
                            end if;
 
                         when others => state <= IDLE;
