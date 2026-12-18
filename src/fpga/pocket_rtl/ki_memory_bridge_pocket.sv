@@ -670,6 +670,46 @@ module ki_memory_bridge #(
   wire         bg_mem_rvalid = (state == BG_SDRAM_WAIT) && sdram_data_valid;
   wire         bg_mem_done   = (state == BG_SDRAM_WAIT) && sdram_done_now;
 
+`ifdef KI2_ACCEL
+  // KI2-only build: Killer Instinct 2 v1.4's background renderer (0x8802D4C0)
+  // runs on ki2_bg_accel. Same MMIO window and SDRAM port; no triangle queue.
+  // The stub returns after starting it; fence_hold (below) keeps the CPU off
+  // what the engine has not finished.
+  assign bg_fence_on    = 1'b0;
+  assign bg_fence_lo    = 32'd0;
+  assign bg_fence_hi    = 32'd0;
+  assign bg_tri_active  = 1'b0;
+  assign bg_tri_full    = 1'b0;
+  assign perf_bg_params = 136'd0;
+  wire  [7:0] ki2_err;
+  wire [14:0] ki2_fence_lo, ki2_fence_hi;     // VRAM line numbers
+  wire        ki2_fence_col;
+  ki2_bg_accel u_bg_accel (
+    .clk           (clk),
+    .reset         (reset),
+    .mmio_wr       (bg_mmio_wr),
+    .mmio_addr     (bg_mmio_addr),
+    .mmio_wdata    (bg_mmio_wdata),
+    .mmio_rdata    (bg_mmio_rdata),
+    .busy          (bg_busy),
+    .err           (ki2_err),
+    .mem_req       (bg_mem_req),
+    .mem_wr        (bg_mem_wr),
+    .mem_word_addr (bg_mem_word_addr),
+    .mem_burst     (bg_mem_burst),
+    .mem_wdata     (bg_mem_wdata),
+    .mem_wbe       (bg_mem_wbe),
+    .mem_ready     (bg_mem_ready),
+    .mem_rdata     (sdram_read_data),
+    .mem_rvalid    (bg_mem_rvalid),
+    .mem_done      (bg_mem_done),
+    .fence_lo      (ki2_fence_lo),
+    .fence_hi      (ki2_fence_hi),
+    .fence_col     (ki2_fence_col),
+    .dbg_es        (),
+    .dbg_ret       ()
+  );
+`else
   ki_bg_accel u_bg_accel (
     .clk           (clk),
     .reset         (reset),
@@ -696,6 +736,7 @@ module ki_memory_bridge #(
     .mem_rvalid    (bg_mem_rvalid),
     .mem_done      (bg_mem_done)
   );
+`endif
 
   // perf_bg (V241). perf_flip changes level at every page flip.
   logic        pbg_flip_d = 1'b0;
@@ -742,6 +783,9 @@ module ki_memory_bridge #(
           pbg_bw != 24'hFFFFFF)
         pbg_bw <= pbg_bw + 24'd1;
     end
+`ifdef KI2_ACCEL
+    perf_bg <= 96'd0;           // KI2 build: room; the counters are not built
+`endif
   end
 
   logic       ki1_bg_sig_ok = 1'b0;
@@ -756,10 +800,27 @@ module ki_memory_bridge #(
   wire fence_fb   = (active_address[31:19] == 13'd0) &&
                     (active_address[18:0] >= 19'h3_0000) && (active_address[18:0] < 19'h7_d800);
   wire fence_flip = !active_rnw && (active_address == 32'h1000_0080) && (bg_busy || bg_tri_active);
+`ifdef KI2_ACCEL
+  // KI2 overlap: the stub returns once the engine has started. While it runs,
+  // a CPU access waits if it is to a frame row the engine has not written back
+  // yet ([fence_lo, fence_hi), VRAM), to the renderer's globals (written at the
+  // end), or - when the stage has an overlay - to the colour table at
+  // 0x0809_0000. The page flip waits for the engine too (fence_flip).
+  wire ki2_fence_vram = (active_address[31:19] == 13'd0) &&
+                        ({1'b0, active_address[18:5]} >= ki2_fence_lo) &&
+                        ({1'b0, active_address[18:5]} <  ki2_fence_hi);
+  // the globals sit in 0x087F_F5C0..F63F: fence the two 128-byte blocks
+  wire ki2_fence_glob = (active_address[31:7] == 25'h10F_FEB) ||   // 0x087F_F580..F5FF
+                        (active_address[31:7] == 25'h10F_FEC);     // 0x087F_F600..F67F
+  wire ki2_fence_coltab = ki2_fence_col && (active_address[31:8] == 24'h08_0900);
+  assign fence_hold = (bg_busy && (ki2_fence_vram || ki2_fence_glob || ki2_fence_coltab)) ||
+                      fence_flip;
+`else
   assign fence_hold = (bg_fence_on && (active_address[31:19] == 13'd0) &&
                        (active_address[18:0] >= bg_fence_lo[18:0]) &&
                        (active_address[18:0] <  bg_fence_hi[18:0])) ||
                       (bg_tri_active && fence_fb) || fence_flip;
+`endif
 
   // V249: KI1's sky copy (0x88018C98) handed to ki_bg_accel's panorama mode.
   // Its two copy loops are replaced in the instruction cache by code that
@@ -774,8 +835,12 @@ module ki_memory_bridge #(
   logic       pano_sig_ok = 1'b0;
   wire pano_in_d = (active_address >= 32'h0801_8d60) && (active_address <= 32'h0801_8ddf);
   wire pano_in_e = (active_address >= 32'h0801_8e20) && (active_address <= 32'h0801_8e9f);
+`ifdef KI2_ACCEL
+  wire pano_stub_hit = 1'b0;
+`else
   wire pano_stub_hit = pano_sig_ok && active_rnw && active_req64 &&
                        (active_size == 3'd4) && (pano_in_d || pano_in_e);
+`endif
 
   logic       floor_ok0 = 1'b0, floor_ok1 = 1'b0;
   logic       tv_ok = 1'b0;
@@ -800,7 +865,16 @@ module ki_memory_bridge #(
   wire fill_e     = fill_ok   && (active_address[31:5] == 27'h040_0c60);   // 0x0801_8C00
   wire add_e      = add_ok    && (active_address[31:5] == 27'h040_0b3e);   // 0x0801_67C0
   wire floor_st   = (active_address[31:10] == 22'h03_FFFC);                // 0x0FFF_F000..03FF
+`ifdef KI2_ACCEL
+  // KI2: the renderer's first line (0x0802_D4C0) once armed, and the stub at
+  // 0x0FFF_F000..0FFF_F0FF.
+  logic ki2_ok = 1'b0;
+  wire  ki2_e     = ki2_ok && (active_address[31:5] == 27'h040_16a6);   // 0x0802_D4C0
+  wire  ki2_st    = (active_address[31:8] == 24'h0F_FFF0);              // 0x0FFF_F000..F0FF
+  wire  floor_hit = floor_fill && (ki2_e || ki2_st);
+`else
   wire floor_hit  = floor_fill && (floor_e0 || floor_e1 || tv_e || aa_l_e || aa_r_e || aah_l_e || aah_r_e || aah_lp_e || aah_rp_e || tex_l_e || tex_r_e || c744_e || c920_e || fill_e || add_e || floor_st);
+`endif
 
   wire bg_mmio_selected = (active_address[31:7] == 25'h020_0004);
   wire bg_mmio_wait_stall = bg_mmio_selected && active_rnw &&
@@ -808,15 +882,47 @@ module ki_memory_bridge #(
   wire bg_mmio_wr_stall = bg_mmio_selected && !active_rnw &&
                           (bg_mmio_tri ? bg_tri_full : bg_tri_active);
   assign cpu_starved = cpu_turn && cpu_wait[2] && !bg_mmio_wait_stall && !bg_mmio_wr_stall;
+`ifdef KI2_ACCEL
+  wire bg_stub_hit = 1'b0;
+  wire bg_stub_hit_ki1_unused = ki1_bg_sig_ok && active_rnw && active_req64 &&
+                     (active_size == 3'd4) &&
+                     (active_address >= 32'h0803_0ba0) &&
+                     (active_address <= 32'h0803_0c1f);
+`else
   wire bg_stub_hit = ki1_bg_sig_ok && active_rnw && active_req64 &&
                      (active_size == 3'd4) &&
                      (active_address >= 32'h0803_0ba0) &&
                      (active_address <= 32'h0803_0c1f);
+`endif
 
   // Unified 256 x 64-bit M10K ROM holding all KI1 accelerator stubs & entry lines.
   (* ramstyle = "M10K" *) logic [63:0] stub_rom [0:255];
   initial begin
     for (int i = 0; i < 256; i++) stub_rom[i] = 64'd0;
+`ifdef KI2_ACCEL
+    // tools/gen_ki2_stub.py (overlap: the stub returns after GO)
+    // line 0: entry 0x0802_D4C0 -> j 0x8FFFF000
+    stub_rom[0] = 64'h00000000_0bfffc00;
+    stub_rom[1] = 64'h00000000_00000000;
+    stub_rom[2] = 64'h00000000_00000000;
+    stub_rom[3] = 64'h00000000_00000000;
+    // line 1: stub 0x8FFF_F000
+    stub_rom[4] = 64'h8d090224_3c08b000;
+    stub_rom[5] = 64'h34090200_3c088000;
+    stub_rom[6] = 64'h2529ffff_bd010000;
+    stub_rom[7] = 64'h25080020_1520fffd;
+    // line 2: stub 0x8FFF_F020
+    stub_rom[8] = 64'h3c08b000_bc1d0000;
+    stub_rom[9] = 64'had1b0204_ad1a0200;
+    stub_rom[10] = 64'h3c088803_ad000224;
+    stub_rom[11] = 64'h3c090002_8d087d18;
+    // line 3: stub 0x8FFF_F040
+    stub_rom[12] = 64'h0109d021_35295800;
+    stub_rom[13] = 64'h03e00008_0109d821;
+    stub_rom[14] = 64'h00000000_0109e021;
+    stub_rom[15] = 64'h00000000_00000000;
+
+`else
     // Lines 0..3 (qwords 0..15): bg_stub (0x0803_0BA0..0C1F)
     stub_rom[0]   = 64'h34090200_3c088000;
     stub_rom[1]   = 64'h2529ffff_bd010000;
@@ -1069,9 +1175,13 @@ module ki_memory_bridge #(
     stub_rom[221] = 64'h00491021_10c0001c;
     stub_rom[222] = 64'h0bfffcb0_bc1d0000;
     stub_rom[223] = 64'h0016b83e_0006b080;
+`endif
   end
 
   wire [8:0] bg_stub_off_w = active_address[8:0] - 9'h1a0;
+`ifdef KI2_ACCEL
+  wire [5:0] stub_line_next = ki2_e ? 6'd0 : (6'd1 + {3'd0, active_address[7:5]});
+`else
   wire [5:0] stub_line_next =
       floor_hit     ? (floor_st ? (active_address[9] ? (6'd32 + {2'd0, active_address[8:5]}) :
                                    active_address[8] ? (6'd18 + {3'd0, active_address[7:5]})
@@ -1093,6 +1203,7 @@ module ki_memory_bridge #(
       pano_stub_hit ? (6'd4 + {3'd0, pano_in_d ? (active_address[7:5] - 3'd3)
                                                : (active_address[7:5] + 3'd3)}) :
                       {4'd0, bg_stub_off_w[6:5]};
+`endif
   wire [7:0] stub_rom_raddr = (state == BG_STUB_RETURN) ? {stub_line, bg_stub_beat + 2'd1}
                                                         : {stub_line_next, 2'd0};
   logic [63:0] stub_rom_q;
@@ -1493,6 +1604,16 @@ module ki_memory_bridge #(
     bg_mmio_wr <= 1'b0;
     bg_mem_ready <= 1'b0;
 
+`ifdef KI2_ACCEL
+    // KI2 v1.4: arm when line 0x0802_D4C0 arrives from SDRAM with the game's
+    // own second instruction (slti at,k1,0x310); disarm on any CPU store to it.
+    if (sdram_data_valid && ((state == SDRAM_READ_WAIT) || fill_tail) &&
+        (operation_address == 32'h0802_d4c0) && (read_words_remaining == 5'd14) &&
+        (sdram_read_data == 32'h2b61_0310))
+      ki2_ok <= 1'b1;
+    if (cpu_request && !cpu_rnw && (cpu_address[31:5] == 27'h040_16a6))
+      ki2_ok <= 1'b0;
+`endif
     // Detect KI1 v1.5D background routine signature (0x27bdfff8 at 0x0803_0B9C)
     // as the last 32-bit word of I-cache line 0x0803_0B80 arrives from SDRAM.
     if (sdram_data_valid && ((state == SDRAM_READ_WAIT) || fill_tail) &&
@@ -1609,6 +1730,16 @@ module ki_memory_bridge #(
         perf_bg_arm[7:4] <= perf_bg_arm[7:4] + 4'd1;
     end
 
+`ifdef KI2_ACCEL
+    // KI2 build: none of KI1's stubs exist, so their arming (and its perf
+    // record) stays off and its signature comparators are not built.
+    ki1_bg_sig_ok <= 1'b0; pano_sig_ok <= 1'b0;
+    floor_ok0 <= 1'b0; floor_ok1 <= 1'b0; tv_ok <= 1'b0;
+    aa_l_ok <= 1'b0; aa_r_ok <= 1'b0; aah_l_ok <= 1'b0; aah_r_ok <= 1'b0;
+    tex_l_ok <= 1'b0; tex_r_ok <= 1'b0;
+    c744_ok <= 1'b0; c920_ok <= 1'b0; fill_ok <= 1'b0; add_ok <= 1'b0;
+    perf_bg_arm <= {63'd0, ki2_ok};
+`endif
     if ((wb_count != 3'd0) && !wb_idle[5]) wb_idle <= wb_idle + 1'b1;
     if (sdram_done && done_owed) done_owed <= 1'b0;
     fill_tail <= 1'b0;
@@ -1738,6 +1869,9 @@ module ki_memory_bridge #(
       vid_beat <= 1'b0;
       vid_read_buffer <= 32'd0;
       ki1_bg_sig_ok <= 1'b0;
+`ifdef KI2_ACCEL
+      ki2_ok <= 1'b0;
+`endif
       pano_sig_ok <= 1'b0;
       floor_ok0 <= 1'b0;
       floor_ok1 <= 1'b0;
@@ -1780,7 +1914,13 @@ module ki_memory_bridge #(
             dcs_rom_inflight <= 1'b1;
             dcs_rom_request_seen_level <= 1'b1;
             state <= DCS_ROM_READ_ISSUE;
+`ifdef KI2_ACCEL
+          // KI2 overlap: the CPU runs beside the engine, so a CPU request that
+          // has waited (cpu_starved; a held one never is) goes before it
+          end else if (!ioctl_download && !cpu_starved && bg_mem_req && sdram_ready && !done_owed && !fill_tail) begin
+`else
           end else if (!ioctl_download && bg_mem_req && sdram_ready && !done_owed && !fill_tail) begin
+`endif
             sdram_address     <= bg_mem_word_addr;
             sdram_burst       <= bg_mem_burst;
             sdram_read        <= !bg_mem_wr;
