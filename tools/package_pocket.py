@@ -15,7 +15,9 @@ Generates bitstream.rbf_r (bit-reversed per APF requirement) and structures:
         README.txt
       danimanx.KillerInstinct/
         Killer Instinct (v1.5d).json
+        Killer Instinct (v1.5d).mra
         Killer Instinct 2 (v1.4).json
+        Killer Instinct 2 (v1.4).mra
 
 Also produces a ready-to-extract ZIP archive: Release/LittleInstinct_Pocket_v<version>.zip (version from core.json)
 """
