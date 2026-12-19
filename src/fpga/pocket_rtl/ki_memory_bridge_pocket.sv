@@ -878,7 +878,7 @@ module ki_memory_bridge #(
 
   wire bg_mmio_selected = (active_address[31:7] == 25'h020_0004);
   wire bg_mmio_wait_stall = bg_mmio_selected && active_rnw &&
-                            (active_address[6:2] == 5'h09) && bg_busy;
+                            (active_address[6:2] == 5'h09) && (bg_busy || bg_tri_active);
   wire bg_mmio_wr_stall = bg_mmio_selected && !active_rnw &&
                           (bg_mmio_tri ? bg_tri_full : bg_tri_active);
   assign cpu_starved = cpu_turn && cpu_wait[2] && !bg_mmio_wait_stall && !bg_mmio_wr_stall;
@@ -923,23 +923,27 @@ module ki_memory_bridge #(
     stub_rom[15] = 64'h00000000_00000000;
 
 `else
-    // Lines 0..3 (qwords 0..15): bg_stub (0x0803_0BA0..0C1F)
-    stub_rom[0]   = 64'h34090200_3c088000;
-    stub_rom[1]   = 64'h2529ffff_bd010000;
-    stub_rom[2]   = 64'h25080020_1520fffd;
-    stub_rom[3]   = 64'h44090000_3c08b000;
-    stub_rom[4]   = 64'h44090800_ad090200;
-    stub_rom[5]   = 64'h44091000_ad090204;
-    stub_rom[6]   = 64'h44092000_ad090208;
-    stub_rom[7]   = 64'h44092800_ad09020c;
-    stub_rom[8]   = 64'had170214_ad090210;
-    stub_rom[9]   = 64'had1b021c_ad1a0218;
-    stub_rom[10]  = 64'had080224_ad020220;
-    stub_rom[11]  = 64'h8d090200_8d090224;
-    stub_rom[12]  = 64'h8d090204_44890000;
-    stub_rom[13]  = 64'h8d170214_44890800;
-    stub_rom[14]  = 64'h03e00008_4404a000;
-    stub_rom[15]  = 64'h00000000_27bd0008;
+    // Lines 0..3 (qwords 0..15): async bg_stub (0x0803_0BA0..0C1F)
+    // Waits for any prior job, flushes D-cache + drops read-ahead (cache 0x1D),
+    // writes MMIO params + GO, advances $s7 (+1200) and $f0 (+10800 if
+    // compressed) in software (zero extra hardware regs), and returns
+    // immediately while ki_bg_accel runs behind the band-granular VRAM fence.
+    stub_rom[0]   = 64'h8c890224_3c04b000;
+    stub_rom[1]   = 64'h34090200_3c088000;
+    stub_rom[2]   = 64'h2529ffff_bd010000;
+    stub_rom[3]   = 64'h25080020_1520fffd;
+    stub_rom[4]   = 64'h44090000_bc1d0000;
+    stub_rom[5]   = 64'h44090800_ac890200;
+    stub_rom[6]   = 64'h44091000_ac890204;
+    stub_rom[7]   = 64'h44082000_ac890208;
+    stub_rom[8]   = 64'h44092800_ac88020c;
+    stub_rom[9]   = 64'hac970214_ac890210;
+    stub_rom[10]  = 64'hac9b021c_ac9a0218;
+    stub_rom[11]  = 64'hac840224_ac820220;
+    stub_rom[12]  = 64'h26f704b0_05000004;
+    stub_rom[13]  = 64'h25292a30_44090000;
+    stub_rom[14]  = 64'h4404a000_44890000;
+    stub_rom[15]  = 64'h27bd0008_03e00008;
     // Lines 4..11 (qwords 16..47): pano_stub (0x0801_8D60..8DDF, 8E20..8E9F)
     stub_rom[16]  = 64'h00063040_24c6fec0;
     stub_rom[17]  = 64'h00004012_240a0014;

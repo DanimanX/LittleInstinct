@@ -404,13 +404,13 @@ module tb_bg_stub;
 
     // 2. The stub's first line. This is the one that has to arrive as code.
     do_fill(32'h0803_0ba0, "stub line 0",
-            64'h34090200_3c088000, 64'h2529ffff_bd010000,
-            64'h25080020_1520fffd, 64'h44090000_3c08b000);
+            64'h8c890224_3c04b000, 64'h34090200_3c088000,
+            64'h2529ffff_bd010000, 64'h25080020_1520fffd);
 
     // 3. The stub's last line: proves the line index, not just the first line.
     do_fill(32'h0803_0c00, "stub line 3",
-            64'h8d090204_44890000, 64'h8d170214_44890800,
-            64'h03e00008_4404a000, 64'h00000000_27bd0008);
+            64'h26f704b0_05000004, 64'h25292a30_44090000,
+            64'h4404a000_44890000, 64'h27bd0008_03e00008);
 
     // 4. One line past the stub: real memory, not the overlay.
     do_fill(32'h0803_0c20, "past the stub",
@@ -430,8 +430,8 @@ module tb_bg_stub;
             64'h03e0000827bd0008, 64'h27bdfff800000000);
     gap_beat = -1;
     do_fill(32'h0803_0ba0, "stub line 0 after a late signature beat",
-            64'h34090200_3c088000, 64'h2529ffff_bd010000,
-            64'h25080020_1520fffd, 64'h44090000_3c08b000);
+            64'h8c890224_3c04b000, 64'h34090200_3c088000,
+            64'h2529ffff_bd010000, 64'h25080020_1520fffd);
 
     // 4c. V244: arming from the replaced line itself, with line 0x0803_0B80
     //     never fetched (hardware: a KI1 boot straight into a fight ran with
@@ -445,8 +445,8 @@ module tb_bg_stub;
             64'h14200002_2b610008, 64'h241b0008_afbf0000,
             64'h001bd880_3c148803, 64'h3c167bde_26940c68);
     do_fill(32'h0803_0ba0, "0BA0 after arming by its own code: the stub",
-            64'h34090200_3c088000, 64'h2529ffff_bd010000,
-            64'h25080020_1520fffd, 64'h44090000_3c08b000);
+            64'h8c890224_3c04b000, 64'h34090200_3c088000,
+            64'h2529ffff_bd010000, 64'h25080020_1520fffd);
 
     // 4d. V246: a CPU write into the replaced lines (an overlay load)
     //     disarms; the next fill of 0x0803_0BA0 is the game's code again,
@@ -456,8 +456,8 @@ module tb_bg_stub;
             64'h14200002_2b610008, 64'h241b0008_afbf0000,
             64'h001bd880_00000000, 64'h3c167bde_26940c68);
     do_fill(32'h0803_0ba0, "0BA0 re-armed: the stub",
-            64'h34090200_3c088000, 64'h2529ffff_bd010000,
-            64'h25080020_1520fffd, 64'h44090000_3c08b000);
+            64'h8c890224_3c04b000, 64'h34090200_3c088000,
+            64'h2529ffff_bd010000, 64'h25080020_1520fffd);
 
     // 5. The MMIO window the stub writes its arguments to. Register 0 is
     //    $f0, the bit-stream pointer: store and read it back.
@@ -519,6 +519,44 @@ module tb_bg_stub;
           if (mem[dst + y*320 + x] !== (((y*320 + x) & 16'hffff) ^ 16'h5a5a))
             bad_px = 1;
       check("accel: uncompressed copy lands in the framebuffer", !bad_px);
+
+      // 6b. Async FMV/parallax band fence: GO returns with engine running,
+      //     a load to an unwritten row is held until dst_cur advances past it,
+      //     and completes before the whole frame finishes (bg_busy still 1).
+      begin : accel_async_fence
+        automatic logic [31:0] held_addr = 32'h0003_0000 + 32'd200 * 32'd640 + 32'd64;
+        automatic bit held_ok = 1;
+        automatic int t2 = 0;
+
+        cpu_write32(32'h1000_020c, 32'h8000_0000, "async: mode = uncompressed");
+        cpu_write32(32'h1000_0218, 32'h8003_0000, "async: dst");
+        cpu_write32(32'h1000_0220, 32'h0000_0000, "async: yscroll = 0");
+        cpu_write32(32'h1000_0224, 32'h0000_0000, "async: GO");
+        @(negedge clk);
+        check("async: engine still busy after GO", dut.bg_busy);
+
+        // Issue a load to row 200: must be held by dst_cur until band 25 finishes.
+        @(negedge clk);
+        cpu_address = held_addr; cpu_rnw = 1'b1; cpu_req64 = 1'b0;
+        cpu_size = 3'd2; cpu_request = 1'b1;
+        @(negedge clk);
+        cpu_request = 1'b0;
+        while (!cpu_done && (t2 < 2_000_000)) begin
+          @(negedge clk);
+          t2 = t2 + 1;
+          if (cpu_done && (dut.u_bg_accel.dst_cur[28:0] <= held_addr[28:0]))
+            held_ok = 0;
+        end
+        check("async: load to row 200 waits until band 25 is written", held_ok && cpu_done);
+        check("async: load to row 200 completes before whole frame finishes", dut.bg_busy);
+
+        // Wait for engine to finish cleanly before next test.
+        while (dut.bg_busy && (t2 < 4_000_000)) begin
+          @(negedge clk);
+          t2 = t2 + 1;
+        end
+        check("async: engine finishes cleanly", !dut.bg_busy);
+      end
     end
 
 

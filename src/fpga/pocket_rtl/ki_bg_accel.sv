@@ -155,21 +155,9 @@ module ki_bg_accel (
   assign dbg_params = {r_dst_base, r_src_fb, r_tile_base, r_mode,
                        pano, r_yscroll, r_k};
 
-  always_comb begin
-    case (mmio_addr)
-      4'h0: mmio_rdata = r_bit_ptr;
-      4'h1: mmio_rdata = {27'd0, r_bit_off};
-      4'h2: mmio_rdata = r_tile_base;
-      4'h3: mmio_rdata = r_mode;
-      4'h4: mmio_rdata = r_src_fb;
-      4'h5: mmio_rdata = r_dmap_ptr;
-      4'h6: mmio_rdata = r_dst_base;
-      4'h7: mmio_rdata = {28'd0, r_k};
-      4'h8: mmio_rdata = {29'd0, r_yscroll};
-      4'h9: mmio_rdata = {31'd0, busy};
-      default: mmio_rdata = 32'd0;
-    endcase
-  end
+  // Only 4'h9 (busy) and 4'h0 (r_bit_ptr, tb_bg_stub) are ever read back;
+  // keeping a 2:1 mux instead of 10:1 saves ~10 LABs on Cyclone V 5CEBA4.
+  assign mmio_rdata = (mmio_addr == 4'h9) ? {31'd0, busy} : r_bit_ptr;
 
   function automatic logic [24:0] va_to_word(input logic [31:0] va);
     logic [31:0] pa;
@@ -315,7 +303,9 @@ module ki_bg_accel (
   logic [31:0] dst_cur;
   logic [31:0] dst_end;
 
-  assign fence_on = busy && pano;
+  // Fence active for both panorama (row-by-row) and FMV/parallax (band-by-band
+  // via dst_cur, releasing 8 rows / 5120 B per band top-to-bottom).
+  assign fence_on = busy && !t_run;
   assign fence_lo = {3'b000, dst_cur[28:0]};
   assign fence_hi = {3'b000, dst_end[28:0]};
 
@@ -529,11 +519,15 @@ module ki_bg_accel (
             state   <= S_P_ROW;
           end
           4'h9: begin
+            automatic logic [31:0] dst_start =
+                r_dst_base + {20'd0, r_yscroll, 9'd0} + {22'd0, r_yscroll, 7'd0};
             busy          <= 1'b1;
             pano          <= 1'b0;
             bs_line_valid <= 1'b0;
-            dst_end       <= r_dst_base + 32'h0002_5800;
-            dst_cur       <= r_dst_base + {20'd0, r_yscroll, 9'd0} + {22'd0, r_yscroll, 7'd0};
+            dst_cur       <= dst_start;
+            // 30 bands x 8 rows x 640 B = 0x25800; matches exact last row even
+            // when r_yscroll > 0 so fence_hi covers all written scanlines.
+            dst_end       <= dst_start + 32'h0002_5800;
             state         <= S_BAND_START;
           end
           default: ;
